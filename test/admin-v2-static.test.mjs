@@ -1026,3 +1026,75 @@ test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with it
   assert.match(css, /\.telemetry-grid \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
   assert.match(css, /@media \(min-width: 1700px\) \{\s*\.telemetry-grid \{ grid-template-columns: repeat\(4, minmax\(0, 1fr\)\); \}/);
 });
+
+test('admin-v2 allows sanitized templated Gemini GenAI paths, redacts raw key queries, and exposes Gemini quickstart snippets without a settings toggle', () => {
+  const f = fixture(true);
+  const metadataOnlyPaths = [
+    '/v1beta/models',
+    '/v1beta/models/:get',
+    '/v1/models/:get',
+    '/v1beta/models/:countTokens',
+    '/v1/models/:countTokens',
+  ];
+  const normalGenerationPaths = [
+    '/v1beta/models/:generateContent',
+    '/v1beta/models/:streamGenerateContent',
+    '/v1/models/:generateContent',
+    '/v1/models/:streamGenerateContent',
+  ];
+
+  for (const p of [...metadataOnlyPaths, ...normalGenerationPaths]) {
+    assert.equal(f.requestMetadata({ path: p }).path, p, `requestMetadata should allow ${p}`);
+  }
+  for (const p of normalGenerationPaths) {
+    assert.equal(f.isNormalRequest({ path: p }), true, `isNormalRequest should accept ${p}`);
+  }
+  for (const p of metadataOnlyPaths) {
+    assert.equal(f.isNormalRequest({ path: p }), false, `isNormalRequest should reject non-generation path ${p}`);
+  }
+  for (const raw of [
+    '/v1beta/models/gemini-neon:generateContent?key=secret_val',
+    '/v1beta/models/gemini-neon:generateContent',
+    '/v1/models/gemini-neon:streamGenerateContent?alt=sse&key=secret_val',
+    '/v1beta/models?key=secret_val',
+  ]) {
+    assert.equal(f.requestMetadata({ path: raw }).path, '[other endpoint]', `raw path must redact: ${raw}`);
+  }
+
+  // Gemini endpoints are always on alongside /v1/* — no toggle in editableSettings.
+  assert.equal(f.editableSettings.some(k => /gemini/i.test(k)), false);
+
+  // Keys endpoint strip copy covers /v1/*, /v1beta/* (Gemini GenAI), and /mcp in English and Chinese.
+  assert.match(source, /API keys authenticate \/v1\/\*, \/v1beta\/\* \(Gemini GenAI\), and \/mcp/);
+  assert.match(source, /API 金鑰同時驗證 \/v1\/\*、\/v1beta\/\*（Gemini GenAI）與 \/mcp/);
+  assert.equal(
+    f.toZhCN('API 金鑰同時驗證 /v1/*、/v1beta/*（Gemini GenAI）與 /mcp 客戶端請求（支援 Bearer 或 x-goog-api-key），可隨時在此複製或撤銷。'),
+    'API 密钥同时验证 /v1/*、/v1beta/*（Gemini GenAI）与 /mcp 客户端请求（支持 Bearer 或 x-goog-api-key），可随时在此复制或撤销。',
+  );
+
+  // Quickstart preset & Client setup snippets cover curl, google-genai, and @google/genai with x-goog-api-key and baseUrl.
+  const presetGemini = f.presetSnippetText('gemini');
+  assert.match(presetGemini, /@google\/genai/);
+  assert.match(presetGemini, /google-genai/);
+  assert.match(presetGemini, /baseUrl:\s*"http:\/\/fixture\.invalid"/);
+  assert.match(presetGemini, /x-goog-api-key: \$GEMINI_GATEWAY_KEY/);
+  assert.match(presetGemini, /\/v1beta\/models\/gemini-neon:generateContent/);
+
+  f.S.clientModel = 'gemini-neon';
+  f.S.snippet = 'gemini-curl';
+  const gCurl = f.snippet();
+  assert.match(gCurl, /http:\/\/fixture\.invalid\/v1beta\/models\/gemini-neon:generateContent/);
+  assert.match(gCurl, /x-goog-api-key: \$GEMINI_GATEWAY_KEY/);
+
+  f.S.snippet = 'gemini-python';
+  const gPy = f.snippet();
+  assert.match(gPy, /from google import genai/);
+  assert.match(gPy, /base_url="http:\/\/fixture\.invalid"/);
+  assert.match(gPy, /model="gemini-neon"/);
+
+  f.S.snippet = 'gemini-js';
+  const gJs = f.snippet();
+  assert.match(gJs, /@google\/genai/);
+  assert.match(gJs, /baseUrl: "http:\/\/fixture\.invalid"/);
+  assert.match(gJs, /model: "gemini-neon"/);
+});

@@ -1,8 +1,8 @@
 # Completion and client-action contract
 
-**Scope:** Ordinary generation paths (`POST /v1/chat/completions`, `POST /v1/responses`). Native search (`native_search: true`), admin management endpoints, and OAuth login paths have separately documented contracts in [API_SUPPORT.md](API_SUPPORT.md) and [ACCOUNT_LIFECYCLE.md](ACCOUNT_LIFECYCLE.md).
+**Scope:** Ordinary generation paths (`POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent`, and their `/v1/models/{model}:*` counterparts). Native search (`native_search: true` / `googleSearch`), admin management endpoints, and OAuth login paths have separately documented contracts in [API_SUPPORT.md](API_SUPPORT.md) and [ACCOUNT_LIFECYCLE.md](ACCOUNT_LIFECYCLE.md).
 
-**Reading priority:** §0 defines the gateway's core client-usability policy and governs how interrupted partial output and zero-output terminal failures are delivered to OpenAI-compatible clients.
+**Reading priority:** §0 defines the gateway's core client-usability policy and governs how interrupted partial output and zero-output terminal failures are delivered to OpenAI-compatible and Gemini GenAI clients.
 
 ---
 
@@ -24,12 +24,13 @@
 - 因此，當已向下游交付可用內容（至少 `2,048 bytes` 文字或已通過驗證的工具呼叫）後發生上游中斷：
   - **Chat SSE** 以 `finish_reason: "stop"`（或 `"tool_calls"`）搭配擴展欄位 `incomplete: true`、`incomplete_details` 及 `[DONE]` 結束本輪交付。
   - **Responses SSE** 先補齊已交付項目的 `done` 事件，再送出帶 `incomplete: true` 與 `incomplete_details`（且 `response.error` 保持 `null`，以符合 OpenAI Responses schema 並避免嚴格 proxy 誤判重連）的 qualified `response.completed`。
-- **結束本輪下游交付，不等於認證上游生成已完整完成。** `incomplete` 屬於閘道相容擴展欄位；忽略擴展欄位的客戶端會按一般完成收尾並保留文字，而支援該欄位的客戶端可同時標示回覆未完整。
+  - **Gemini GenAI（`:streamGenerateContent` 與 `:generateContent`）** 以 `finishReason: "OTHER"`（若本輪已交付通過驗證的 `functionCall`，則為 `"STOP"` 以免客戶端丟棄工具呼叫）搭配 `finishMessage` 與標頭 `X-Gemini-Incomplete: true` 平穩結束交付，**絕不偽造 `finishReason: "MAX_TOKENS"`**。
+- **結束本輪下游交付，不等於認證上游生成已完整完成。** `incomplete` / `X-Gemini-Incomplete: true` 屬於閘道標示；忽略擴展標頭或欄位的客戶端會保留已收到的內容，而支援檢查的客戶端可同時辨識回覆未完整。
 
 ### 必須維持的不變條件
 
 1. **保留可用內容、停止自動重送：** 讓使用者留在原對話繼續下一輪操作，無須另開新 session。
-2. **禁止退回無限重試陷阱：** 不得僅因缺少上游終止訊號，就將已交付可用內容的串流改回裸斷線、錯誤覆寫或偽造 `finish_reason: "length"`。
+2. **禁止退回無限重試陷阱：** 不得僅因缺少上游終止訊號，就將已交付可用內容的串流改回裸斷線、錯誤覆寫或偽造 `finish_reason: "length"` / Gemini `finishReason: "MAX_TOKENS"`。
 3. **嚴格區分文字保留與工具執行：** 極短殘片（`< 2,048 bytes` 且無工具呼叫）、零輸出故障與半截工具呼叫各自受嚴格門檻保護，絕不放行未通過名稱與 JSON Schema 驗證的工具呼叫。
 4. **日後任何替代方案的驗收門檻：** 必須以隔離測試與真實客戶端同時證明「已收到回覆保留、本輪結束不重送、原對話可繼續、未確認工具不誤執行」。
 
@@ -54,7 +55,7 @@ Regardless of whether upstream generation succeeded or failed, the gateway must 
 3. fabricate `context_length_exceeded` or any token ceiling the gateway does not enforce;
 4. shorten or summarize conversation history silently;
 5. conceal interruption or claim verified upstream completion without evidence (the documented `incomplete: true` partial-delivery termination in §0 explicitly preserves interruption metadata);
-6. report `finish_reason: "length"` for a transport EOF or reset;
+6. report `finish_reason: "length"` (OpenAI) or `finishReason: "MAX_TOKENS"` (Gemini) for a transport EOF or reset;
 7. release an incomplete or schema-invalid tool call for execution.
 
 ## 3. Two dimensions, not one
@@ -88,7 +89,17 @@ A continuation design is invalid whenever:
 
 ## 5. What the caller receives
 
-Ordinary public requests defer downstream HTTP headers until text, a validated tool call, or normal completion arrives; upstream HTTP `200` alone never commits an empty stream. For allowlisted zero-output failures after a provider attempt and configured internal recovery, the terminal contract returns `GENERATION_FAILED` with `type: "server_error"`, `param: null`, `upstream_code`, `upstream_status`, `client_action: "stop_turn"`, and `X-Should-Retry: false` (HTTP `422` on Chat Completions, HTTP `400` on Responses). Admission, quota, authentication, validation, cancellation, native-search, and admin paths keep their own status codes; see [API_SUPPORT.md](API_SUPPORT.md#streaming-and-correctness).
+Ordinary public requests defer downstream HTTP headers until text (past the `2,048`-byte initial prefix hold), a validated tool call, or normal completion arrives; upstream HTTP `200` alone never commits an empty stream. For allowlisted zero-output failures after a provider attempt and configured internal recovery, the terminal contract returns `GENERATION_FAILED` with `X-Should-Retry: false`:
+
+- **OpenAI routes**: `{ error: { type: "server_error", param: null, code: "GENERATION_FAILED", terminal: true, retryable: false, client_action: "stop_turn", upstream_code, upstream_status } }` (`HTTP 422` on Chat Completions, `HTTP 400` on Responses).
+- **Gemini GenAI routes** (`/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, and `/v1/models/{model}:*`): Google REST error envelope with **`HTTP 422` `FAILED_PRECONDITION`** (`details[0].reason: "GENERATION_FAILED"`) and `X-Should-Retry: false`. Because `@google/genai` and `google-genai` auto-retry `408`/`429`/`5xx` and do **not** retry `422`, exhausted zero-output turns halt cleanly without looping.
+
+Gemini `:streamGenerateContent` supports two wire formats sharing the same `2,048`-byte prefix hold and `short_output` single replacement retry:
+
+- **`?alt=sse`**: `text/event-stream; charset=utf-8` emitting `data: <GenerateContentResponse JSON>\n\n` frames with **no `[DONE]` sentinel** and 45s `: keepalive\n\n` comments allowed.
+- **Default JSON-array stream (no `alt`)**: chunked `application/json` array (`[\n{...},\n{...}\n]`) with **SSE keepalives strictly disabled** so raw JSON parsing is never corrupted.
+
+Admission, quota, authentication, validation, cancellation, native-search, and admin paths keep their own status codes; see [API_SUPPORT.md](API_SUPPORT.md#streaming-and-correctness).
 
 | Route | Stream | Headers sent | Output so far | What the caller gets |
 |---|---|---|---|---|
@@ -101,16 +112,20 @@ Ordinary public requests defer downstream HTTP headers until text, a validated t
 | Responses | no | — | partial | **HTTP 200** + response `status: "incomplete"`, `incomplete_details`, `error` |
 | Responses | yes | yes | usable text or validated calls | Delivered item `done` events, then `response.completed` qualified with `incomplete: true` on both event and response plus `incomplete_details` (`response.error: null` so strict Responses proxies do not misclassify delivered output as a transport failure) |
 | Responses | yes | yes | below usable gate, no calls | `response.incomplete` event with original failure details |
+| Gemini (`:generateContent` / `:streamGenerateContent`) | either | no | none | Allowlisted exhausted generation: **HTTP `422` `FAILED_PRECONDITION`** (`GENERATION_FAILED`) Google REST error envelope + `X-Should-Retry: false` before streaming starts; otherwise applicable Google REST error status |
+| Gemini (`:generateContent`) | no | — | partial | **HTTP 200** + `X-Gemini-Incomplete: true`, `finishReason: "OTHER"` (or `"STOP"` when carrying validated `functionCall` parts), and `finishMessage` (never `MAX_TOKENS`) |
+| Gemini (`:streamGenerateContent`) | `?alt=sse` or JSON array | yes | at/above `2,048`-byte gate, or any validated `functionCall` parts | Final `GenerateContentResponse` frame with `finishReason: "OTHER"` (or `"STOP"` when carrying validated `functionCall` parts) and `finishMessage` (`X-Gemini-Incomplete: true` is also sent on responses whose headers were not yet flushed; SSE closes without `[DONE]`; JSON array closes `]`; never `MAX_TOKENS`) |
+| Gemini (`:streamGenerateContent`) | `?alt=sse` or JSON array | yes | below `2,048`-byte gate and no calls | Terminal Google REST error object emitted inside the stream (`?alt=sse` frame without `[DONE]` or closing JSON-array element); no normal `finishReason: "STOP"` |
 | any | any | yes | any | Socket write impossible: stream closes without a terminal event (caller must treat missing terminal signal as `unknown` / interrupted, never verified completion) |
 
 Two key invariants:
 
-1. **HTTP 200 alone does not prove complete upstream generation.** Always inspect `incomplete` / `status: "incomplete"` when exact completeness matters.
+1. **HTTP 200 alone does not prove complete upstream generation.** Always inspect `incomplete` / `status: "incomplete"` (OpenAI) or `X-Gemini-Incomplete: true` / `finishReason` / `finishMessage` (Gemini) when exact completeness matters.
 2. **A closed stream without a terminal event is `unknown`, not success.**
 
 ## 6. Failure inventory: responsibility and caller action
 
-The Status column lists internal failure status and, where applicable, the public zero-output terminal mapping (`Chat 422 / Responses 400`). Original upstream status and error codes remain preserved in `upstream_status` / `upstream_code` and admin attempt diagnostics.
+The Status column lists internal failure status and, where applicable, the public zero-output terminal mapping (`Chat 422 / Responses 400 / Gemini 422 FAILED_PRECONDITION`). Original upstream status and error codes remain preserved in `upstream_status` / `upstream_code` and admin attempt diagnostics.
 
 | Failure family | Codes | Status | Responsibility | Caller action |
 |---|---|---|---|---|
@@ -153,8 +168,8 @@ The Status column lists internal failure status and, where applicable, the publi
 1. **No server-side continuation checkpoint (Class A).** `request-resumption` shares an in-flight or recently completed identical response (`< 400` and complete); interrupted or failed responses are evicted rather than continued from a model KV checkpoint.
 2. **Partial history replay scope.** Explicit `status: "incomplete"` Responses items are rejected if replayed verbatim as unsettled items, whereas qualified delivery-completed partial turns can remain in ordinary client threads without forcing a new session.
 3. **Tool call / result pairing is strictly enforced.** `PENDING_TOOL_CALLS` rejects turns where assistant tool calls lack matching tool results (`src/openai-contract.mjs`). Truncated tool fences are never emitted as executable calls.
-4. **`finish_reason: "length"` is never synthesized for transport interruptions.** Because the gateway enforces byte/structural bounds rather than an output-token cap, an unexpected upstream EOF is never mislabelled as a token-limit stop.
+4. **`finish_reason: "length"` and Gemini `finishReason: "MAX_TOKENS"` are never synthesized for transport interruptions.** Because the gateway enforces byte/structural bounds rather than an output-token cap, an unexpected upstream EOF is never mislabelled as a token-limit stop.
 5. **Structured size-limit fields are minimal.** While `GENERATION_FAILED` carries machine-readable `terminal`, `retryable`, `client_action`, and `upstream_code`, input-size errors (`400` / `413`) currently report fixed error codes without uniform `{ scope, unit, maximum, actual }` metadata.
 6. **Already-committed revisions cannot be retracted.** Same-ID upstream revisions before any bytes or tool calls are committed downstream reconcile atomically in memory; revisions arriving after downstream bytes are already flushed preserve the delivered prefix and close with explicit incomplete metadata rather than splicing conflicting answers.
 7. **`maxPromptBytes` measures the raw UTF-8 HTTP request body** (including JSON syntax and escaping), not tokenized prompt length. It is optional and `0` (disabled) by default.
-8. **Client SDK retry loops remain client-controlled.** HTTP status codes and `X-Should-Retry: false` are chosen for compatibility with tested OpenAI SDKs and coding agents, but custom callers with aggressive retry middleware should inspect `error.code === "GENERATION_FAILED"` and `incomplete: true`.
+8. **Client SDK retry loops remain client-controlled.** HTTP status codes and `X-Should-Retry: false` are chosen for compatibility with tested OpenAI SDKs, Google GenAI SDKs (`@google/genai`, `google-genai`), and coding agents, but custom callers with aggressive retry middleware should inspect `error.code === "GENERATION_FAILED"` (or Gemini `details[].reason === "GENERATION_FAILED"`), `incomplete: true`, and `X-Gemini-Incomplete: true`.

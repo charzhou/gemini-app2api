@@ -1,17 +1,19 @@
-# OpenAI compatibility · contract v1
+# OpenAI & Gemini GenAI compatibility · contract v1
 
-This document specifies the gateway's scoped OpenAI-compatible contract. Transport connects directly to Gemini's native Robin HTTP/2 service. Caller-defined functions use an **explicit validated prompt protocol** rather than native Gemini structured function calling: the gateway never executes caller tools, and a `tool_calls` event hands off validated arguments to the client rather than claiming execution.
+This document specifies the gateway's scoped OpenAI-compatible (`/v1/*`), Gemini GenAI (`/v1beta/models*` and `/v1/models/{model}*`), and MCP (`/mcp`) contracts. Transport connects directly to Gemini's native Robin HTTP/2 service. Caller-defined functions use an **explicit validated prompt protocol** rather than native Gemini structured function calling: the gateway never executes caller tools, and a `tool_calls` / `functionCall` event hands off validated arguments to the client rather than claiming execution.
 
 ## Endpoints
 
 | Endpoint | JSON | SSE | Notes |
 |---|---:|---:|---|
-| `GET /v1/models` | yes | n/a | Requires a gateway bearer API key; lists supported model aliases and metadata, not live account entitlement. |
+| `GET /v1/models` | yes | n/a | Requires a gateway bearer API key; strictly OpenAI `{ object: "list", data: [...] }` format listing supported model aliases and metadata, not live account entitlement. |
 | `POST /v1/chat/completions` | yes | yes | Text and user image messages, function tools, and linked tool results. |
 | `POST /v1/responses` | yes | yes | Text and user image input, `instructions`, `function_call`/`function_call_output`, historical `custom_tool_call`/`custom_tool_call_output`, and stripped `reasoning` replay items. |
 | `POST /v1/images/generations` | yes | n/a | OpenAI-compatible native Nano Banana image generation and reference-image editing (`b64_json`). |
 | `POST /v1/music/generations` | yes | n/a | **Gateway extension endpoint** (OpenAI-style, not an official OpenAI API): native Lyria 3.5 music generation (`mp3`/`mp4` + optional album cover `b64_json`). |
 | `POST /v1/videos/generations` | yes | n/a | **Gateway extension endpoint** (OpenAI-style, not an official OpenAI API): native Veo MP4 video and animated GIF generation (`format`: `mp4` default or `gif`; `aspect_ratio`: `16:9`/`9:16`, up to `3` optional reference `images` for image-to-video, + optional thumbnail `b64_json`, `32 MiB` HTTP JSON cap; requires AI Plus/Pro/Ultra; `veo`/`veo-3` share the verified mobile Auto routing policy; uses `temporaryChat: false` for async polling with best-effort `DeleteConversation` cleanup). |
+| `GET /v1beta/models`<br>`GET /v1{,beta}/models/{model}` | yes | n/a | Official Gemini GenAI model catalog and model lookup; see [Gemini GenAI protocol](#gemini-genai-protocol-v1betamodels-and-v1modelsmodel). |
+| `POST /v1{,beta}/models/{model}:generateContent`<br>`POST /v1{,beta}/models/{model}:streamGenerateContent`<br>`POST /v1{,beta}/models/{model}:countTokens` | yes | yes (`?alt=sse`) / JSON array | Official Gemini GenAI generation, streaming, Nano Banana `IMAGE` modality, `googleSearch` grounding, and local heuristic token counting; always enabled alongside `/v1/*` for valid client API keys. |
 | `POST /mcp` | yes | n/a | Streamable HTTP MCP JSON-RPC 2.0 endpoint (`ask_gemini`, `gemini_search`, `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video` [`5.5 MiB` inline cap], `gemini_quota`, plus opt-in `gemini_youtube`); requires bearer API key and respects `mcpEnabled`. |
 
 Unsupported OpenAI endpoints (file uploads, `/v1/audio/*`, `/v1/videos` async jobs, Realtime, embeddings, batches, fine-tuning, and stored Responses retrieval) return an explicit unsupported error. Unknown semantically significant request fields return `4xx`. Documented advisory sampling hints (and Responses inert `text.verbosity`) are accepted for compatibility without altering generation, whereas Chat `response_format` and Responses `text.format` are actively enforced in prompt guidance and bounded terminal validation as detailed below.
@@ -35,7 +37,7 @@ Unsupported OpenAI endpoints (file uploads, `/v1/audio/*`, `/v1/videos` async jo
 | Agent / Codex compatibility | Validated cache/client hints, `store: false`, `parallel_tool_calls`, and `reasoning_effort` / `reasoning.effort` mapping | No upstream prompt caching, stored Responses, hidden chain-of-thought text, encrypted continuation state, or gateway-generated summaries. |
 | Sessions | API-key owner plus explicit session header (or recognized hashed `prompt_cache_key` fallback) for soft account affinity and identical-request sharing | Not durable server-side memory; send complete conversation history on every turn. |
 
-`GET /health` and `GET /ready` are local operational endpoints, never model probes. `/admin/api/*` serves the web console under separate `HttpOnly` cookie, exact `Origin`, and CSRF protections—never public bearer keys. When `GATEWAY_ADMIN_PASSWORD` is empty on a loopback-only listener, `GET /admin/api/session` bootstraps a local cookie/CSRF session without a password prompt; remote listeners always require a configured password, and `/v1/*` and `/mcp` always require a client API key. In-memory `/admin/api/overview` and `/admin/api/diagnostics` `modelTelemetry` counters (`requests`, `successes`, `failures`, `retries`, `errorCounts`, `outputBytes`) measure **provider attempts** (including internal failover/recovery retries and explicit single-account tests, rather than deduplicated client HTTP request totals) with zero prompt or response text retention.
+`GET /health` and `GET /ready` are local operational endpoints, never model probes. `/admin/api/*` serves the web console under separate `HttpOnly` cookie, exact `Origin`, and CSRF protections—never public bearer keys. When `GATEWAY_ADMIN_PASSWORD` is empty on a loopback-only listener, `GET /admin/api/session` bootstraps a local cookie/CSRF session without a password prompt; remote listeners always require a configured password, and `/v1/*`, `/v1beta/*`, and `/mcp` always require a client API key. In-memory `/admin/api/overview` and `/admin/api/diagnostics` `modelTelemetry` counters (`requests`, `successes`, `failures`, `retries`, `errorCounts`, `outputBytes`) measure **provider attempts** (including internal failover/recovery retries and explicit single-account tests, rather than deduplicated client HTTP request totals) with zero prompt or response text retention.
 
 ## MCP Streamable HTTP (`POST /mcp`)
 
@@ -46,6 +48,87 @@ Unsupported OpenAI endpoints (file uploads, `/v1/audio/*`, `/v1/videos` async jo
 - **JSON-RPC & payload bounds**: Notifications return HTTP `202` with empty body; invalid JSON returns JSON-RPC `-32700` and malformed request objects return `-32600`. `maxBodyBytes` and `maxPromptBytes` (`PROMPT_SIZE_LIMIT`) are enforced on raw HTTP request bytes before image decoding as well as on normalized payloads.
 - **Tools & LFI defense**: Exposes `ask_gemini` (supports inline `data:` image and PDF `documents` URLs; local filesystem `images[].path` and `documents[].path` are explicitly rejected on HTTP `/mcp` to prevent server-side LFI), `gemini_search` (grounded `native_search` with formatted Markdown citations), `gemini_generate_image`, `gemini_generate_music`, `gemini_generate_video` (supports optional inline reference `images`, blocks local paths), `gemini_quota` (sanitized pool-level summary with zero emails, labels, tokens, or account IDs), and opt-in `gemini_youtube`. Incomplete upstream turns are surfaced with `isError: true` and an `[INCOMPLETE]` prefix.
 - **stdio bridge (`bin/gemini-gateway mcp`)**: For stdio-only MCP clients, invoke `node /path/to/gemini-app2api/bin/gemini-gateway mcp` with `GEMINI_GATEWAY_URL` (HTTPS required for non-loopback hosts) and `GEMINI_GATEWAY_API_KEY`. The bridge bounds concurrency (`8` in-flight requests), ignores cwd `.env` overrides, and translates client `notifications/cancelled` into HTTP abort signals that cancel upstream generation.
+
+## Gemini GenAI protocol (`/v1beta/models*` and `/v1/models/{model}*`)
+
+The gateway exposes the official Gemini Developer REST wire surface directly inside `src/gateway/`—reusing the shared multi-account pool, failover, admission queue, stateless prefix cache, and request resumption—so `@google/genai`, `google-genai`, Gemini CLI, Vercel AI SDK (`@ai-sdk/google`), Cline/Roo Code, Cherry Studio, LiteLLM, and raw HTTP callers connect without an external translation proxy. Gemini GenAI endpoints are always enabled alongside `/v1/*` for valid client API keys (no separate admin toggle).
+
+### Endpoints and `/v1` vs `/v1beta` coexistence
+
+| Method & Path | Logged template path | Wire format & notes |
+|---|---|---|
+| `GET /v1beta/models` | `/v1beta/models` | Returns `{ models: [Model], nextPageToken? }` with optional `?pageSize=` (`1..1000`) and `?pageToken=`. Lists the four canonical conversation models (`models/gemini-neon`, `models/gemini-carbon`, `models/gemini-hydrogen`, `models/gemini-flash-lite`) plus Nano Banana image models (`models/nano-banana`, `models/nano-banana-3`). |
+| `GET /v1beta/models/{model}`<br>`GET /v1/models/{model}` | `/v1beta/models/:get`<br>`/v1/models/:get` | Returns a single `Model` resource (`name`, `baseModelId`, `version`, `displayName`, `inputTokenLimit`, `outputTokenLimit`, `supportedGenerationMethods`, `thinking`). Unknown or malformed model IDs fail with `404 NOT_FOUND`. |
+| `POST /v1beta/models/{model}:generateContent`<br>`POST /v1/models/{model}:generateContent` | `/v1beta/models/:generateContent`<br>`/v1/models/:generateContent` | Non-streaming JSON `GenerateContentResponse` supporting text, multimodal `inlineData`/`fileData`, caller function calling, structured JSON outputs, `googleSearch` grounding, opt-in native YouTube, and Nano Banana `responseModalities` containing `"IMAGE"`. |
+| `POST /v1beta/models/{model}:streamGenerateContent`<br>`POST /v1/models/{model}:streamGenerateContent` | `/v1beta/models/:streamGenerateContent`<br>`/v1/models/:streamGenerateContent` | With `?alt=sse`: `text/event-stream; charset=utf-8` (`data: <GenerateContentResponse JSON>\n\n`, **no `[DONE]` sentinel**, 45s keepalive comments allowed). Without `alt`: chunked `application/json` array (`[\n{...},\n{...}\n]`) with SSE keepalives strictly disabled. Any other `alt` value fails with `400 INVALID_ARGUMENT`. |
+| `POST /v1beta/models/{model}:countTokens`<br>`POST /v1/models/{model}:countTokens` | `/v1beta/models/:countTokens`<br>`/v1/models/:countTokens` | Accepts `{ contents, ... }` or `{ generateContentRequest }` (mutually exclusive; if `generateContentRequest.model` is present it must canonically match the URL model). Runs local normalization and heuristic estimation with zero upstream requests, returning `{ totalTokens, promptTokensDetails? }` and `X-Gemini-Usage: estimated`. |
+| `GET /v1/models` | `/v1/models` | **Unchanged OpenAI format** (`{ object: "list", data: [...] }`). Gemini callers discovering models must use `GET /v1beta/models` (`apiVersion: "v1beta"`). |
+
+- **Dual-version SDK ergonomics**: Because modern `@google/genai` and `google-genai` (v3+) default to `apiVersion: "v1"`, exposing non-colliding `/v1/models/{model}*` routes alongside `/v1beta/models*` lets SDK clients point `httpOptions.baseUrl` / `HttpOptions(base_url=...)` directly at the gateway origin (e.g. `http://127.0.0.1:18989`, without `/v1` or `/v1beta`) with zero extra path configuration, while keeping `GET /v1/models` strictly OpenAI-compatible.
+- **Fail-closed unsupported surfaces**: Imagen `:predict`, Veo `:predictLongRunning` / Operations polling, Files API (`/upload/v1beta/files`), Interactions API (`/v1beta/interactions`), embeddings, unknown query parameters, and unrecognized `/v1beta/*` or `/v1/models/{model}:*` actions return Google REST error envelopes (`404 NOT_FOUND` or `400 INVALID_ARGUMENT`).
+
+### Authentication, credential scrubbing, and model IDs
+
+- **Client key carriers**: Reuses existing gateway client API keys (`gsk_*`; admin cookies are never accepted). Accepts `x-goog-api-key` (preferred and sent by default by official SDKs), `Authorization: Bearer <key>`, or `?key=<key>` query parameter. Duplicate `?key=` parameters fail with `400 DUPLICATE_API_KEY`; conflicting credentials across multiple carriers fail with `401 CONFLICTING_API_KEY`.
+- **Zero-leak telemetry**: Gateway request logs, error messages, diagnostics, and Admin UI metadata strictly record static templated paths (such as `/v1beta/models/:generateContent`) and never persist raw `req.url`, `url.search`, or `?key=` values.
+- **Canonical honest model IDs**: Follows the same honest consumer-mode IDs as `/v1/models` (`models/gemini-neon`, `models/gemini-carbon`, `models/gemini-hydrogen`, `models/gemini-flash-lite`, plus `models/nano-banana` and `models/nano-banana-3`). An optional single `models/` prefix is stripped during normalization; transitional alias `gemini-argon` resolves to `gemini-neon` (omitted from list output). Unknown models and double prefixes (`models/models/...`) fail with `404 NOT_FOUND` (`MODEL_NOT_FOUND`).
+
+### Wire conventions, `thinkingConfig`, and advisory parameters
+
+- **Naming style**: Request payloads recursively accept both Proto3 JSON `lowerCamelCase` and `snake_case` (`systemInstruction`/`system_instruction`, `inlineData`/`inline_data`, `thinkingConfig`/`thinking_config`, etc.); supplying both spellings on the same object fails with `400 INVALID_ARGUMENT`. Responses strictly emit `lowerCamelCase`.
+- **`thinkingConfig`**:
+  - `thinkingLevel` (case-insensitive): `MINIMAL` / `NONE` → `0`, `LOW` → `1`, `MEDIUM` / `HIGH` / `XHIGH` → `2`, `THINKING_LEVEL_UNSPECIFIED` → default `2`.
+  - `thinkingBudget` (heuristic mapping; never upstream token enforcement): `0` → `0`, `-1` → `2`, `1..1024` → `1`, `> 1024` → `2`. Non-integers or values `< -1` fail with `400`; providing both `thinkingLevel` and `thinkingBudget` fails with `400 CONFLICTING_THINKING_SETTINGS`.
+  - `includeThoughts` (boolean): accepted as an inert compatibility hint (`X-Gemini-Ignored-Parameters`); hidden thought text and `thoughtSignature` are never fabricated. Replayed `thought: true` parts and validated `thoughtSignature` fields (`<= 4 MiB` each, `<= 16 MiB` total) are stripped cleanly and excluded from the `4 MiB` text JSON budget and estimated token counts.
+- **Advisory vs. fail-closed options**: `temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`, `presencePenalty`, `frequencyPenalty`, `seed`, `safetySettings`, `candidateCount: 1`, and `includeThoughts` are accepted without altering upstream generation and reported via `X-Gemini-Ignored-Parameters` (plus `X-Gemini-Token-Limit: not-enforced` when `maxOutputTokens` is set). Semantically divergent or unimplemented features—including `candidateCount !== 1`, `cachedContent`, `responseLogprobs: true`, `logprobs`, `speechConfig`, `mediaResolution`, `routingConfig`, `codeExecution`, `urlContext`, `googleMaps`, `computerUse`, `fileSearch`, `"AUDIO"` output modality, and unknown fields—fail closed with `400 INVALID_ARGUMENT`.
+
+### Function calling, structured outputs, grounding, multimodal gates, and Nano Banana
+
+- **Function calling (`functionDeclarations` & `toolConfig`)**:
+  - Uses the gateway's caller-validated prompt tool protocol (caller executes functions locally).
+  - `functionDeclarations` accepts either OpenAPI `parameters` (normalizing uppercase `Type` enums `OBJECT`/`STRING`/`ARRAY`/`INTEGER`/`NUMBER`/`BOOLEAN`/`NULL` to lowercase JSON Schema, stripping inert `propertyOrdering`/`example`, and converting stringified numeric bounds) or standard `parametersJsonSchema` (mutually exclusive).
+  - `toolConfig.functionCallingConfig`: `AUTO` → `auto`, `NONE` → `none`, `ANY` (all or omitted) → `required`, `ANY` with a single `allowedFunctionNames` entry → named forced call; `AUTO`/`ANY`/`VALIDATED` with 2+ `allowedFunctionNames` filters active declared functions while preserving historical tool replay validity; unknown tool names in `allowedFunctionNames` return `400`.
+  - **FIFO positional ID pairing**: Explicit `functionCall.id` / `functionResponse.id` values are preserved. When `id` is omitted, calls and responses are paired deterministically in FIFO positional order by `name` (`call_gemini_<n>`). Unmatched/extra `functionResponse` parts or pending calls interrupted by user text fail closed with `400`. `functionResponse` is accepted in `user`, `function`, or `tool` roles; multimodal `functionResponse.parts` are hoisted into a follow-up user turn. Emitted `functionCall` parts always include a unique `id` (`call_<hex>`) and terminate with `finishReason: "STOP"`.
+- **Structured outputs (`responseMimeType`, `responseSchema`, `responseJsonSchema`)**:
+  - `responseMimeType: "text/plain"` (default plain text).
+  - `responseMimeType: "application/json"` without a schema enforces any valid UTF-8 JSON root value (object, array, string, number, boolean, or `null`) rather than restricting to JSON objects.
+  - `responseMimeType: "application/json"` with `responseSchema` (OpenAPI Schema normalized) or `responseJsonSchema` (standard JSON Schema; mutually exclusive) compiles against the gateway's bounded JSON Schema subset and validates the buffered reply (`502 INVALID_STRUCTURED_OUTPUT_JSON` / `502 STRUCTURED_OUTPUT_SCHEMA_MISMATCH`). Supplying a schema without `responseMimeType: "application/json"`, or requesting unsupported MIME types such as `text/x.enum`, fails with `400 INVALID_ARGUMENT`.
+- **`googleSearch` grounding**:
+  - `tools: [{ googleSearch: {} }]` routes to native Robin Google Search on `gemini-neon` (`gemini-argon`) and `gemini-hydrogen` at thinking levels `0`, `1`, or `2` (`<= 16 KiB` prompt, PNG/JPEG/WebP/GIF images allowed; incompatible with caller functions, structured outputs, YouTube, or audio/video/PDF; legacy `googleSearchRetrieval.dynamicRetrievalConfig` rejected with `400`).
+  - When upstream invokes the `google` native tool, `candidates[0].groundingMetadata` returns deduplicated safe public web `groundingChunks[].web.{ uri, title }` (capped at `64`, excluding `forceAccount: true`) and `groundingSupports[].segment.{ partIndex: 0, startIndex, endIndex, text }` using **UTF-8 byte offsets** (not UTF-16 code units).
+  - **Permissive direct answer**: If upstream completes normally without invoking the `google` tool, the Gemini endpoint returns the verified direct answer and omits `groundingMetadata`, while still enforcing completion validation and rejecting any non-`google` native tool (`502 UNSUPPORTED_NATIVE_TOOL_REPORT`).
+- **Multimodal `inlineData` & `fileData` dual gates**:
+  - `inlineData` accepts the same validated image, audio, video, and PDF MIME types and size limits (`256` total attachments, `20 MiB` per attachment, `256 MiB` decoded total) as OpenAI endpoints.
+  - `fileData.fileUri` reuses the gateway's existing operator gates:
+    - Public HTTP(S) image URLs (image MIME or omitted MIME) enforce `allowRemoteImages` (`403 REMOTE_IMAGES_DISABLED` when off; full SSRF/DNS/redirect/size protections when on).
+    - Public YouTube URLs enforce `nativeYoutubeEnabled` (`403 NATIVE_YOUTUBE_DISABLED` when off; text-only `<= 16 KiB`, `gemini-hydrogen` `0/1/2` or `gemini-neon` `2`, `temporaryChat: false` + best-effort `DeleteConversation` cleanup; rejects `videoMetadata`, attachments, tools, `googleSearch`, and structured outputs).
+    - `gs://`, Files API URIs, `file:`, `blob:`, non-HTTP(S), and remote audio/video/PDF URLs fail closed with `400 UNSUPPORTED_FILE_URI`.
+- **Nano Banana `responseModalities` (`IMAGE` / `TEXT+IMAGE`)**:
+  - Setting `responseModalities` to `["IMAGE"]` or `["TEXT", "IMAGE"]` (or omitting it on `nano-banana` / `nano-banana-3`) routes to native Nano Banana image generation on `nano-banana`, `nano-banana-3`, `gemini-neon` (`gemini-argon`), and `gemini-hydrogen` (`gemini-carbon`, `gemini-flash-lite`, and `"AUDIO"` return `400`).
+  - Supports single-turn text plus up to `4` reference images (`inlineData` or `allowRemoteImages`-gated HTTP(S) `fileData`); `imageConfig.aspectRatio` maps to the 10 supported aspect ratios (`imageConfig.imageSize` and unsupported ratios return `400`); cannot combine with tools, `googleSearch`, YouTube, structured output, or non-image attachments. `["TEXT", "IMAGE"]` includes sanitized text alongside `inlineData` image parts; `:streamGenerateContent` buffers until validation succeeds and emits a single frame; `generationCommitted` continues to prevent cross-account replay after upstream commitment.
+- **`:countTokens` and `usageMetadata` heuristic**:
+  - Token counts on `:countTokens` and `GenerateContentResponse.usageMetadata` (`promptTokenCount`, `candidatesTokenCount`, `totalTokenCount`, plus `cachedContentTokenCount` on actual stateless prefix-cache hits) are local heuristic estimates (`ceil(canonicalPromptUtf16Units / 3.5) + imageCount * 258`, header `X-Gemini-Usage: estimated`), never official SentencePiece tokenization or billing counters.
+
+### Google REST error envelope
+
+All errors on `/v1beta/*` and `/v1/models/{model}*` serialize in the official Google REST error envelope without leaking secrets or stack traces:
+
+```json
+{"error":{"code":400,"message":"Sanitized description.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNSUPPORTED_PARAMETER","domain":"gemini-app2api"}]}}
+```
+
+| HTTP status | Google gRPC `status` | Representative gateway causes |
+|---:|---|---|
+| `400` / `413` / `415` | `INVALID_ARGUMENT` | Invalid schema/parameter, duplicate `?key=`, unsupported MIME/modality/URI, payload or prompt size limit |
+| `401` | `UNAUTHENTICATED` | Missing, invalid, or conflicting client API key (`INVALID_API_KEY`, `CONFLICTING_API_KEY`) |
+| `403` | `PERMISSION_DENIED` | Policy gate disabled (`REMOTE_IMAGES_DISABLED`, `NATIVE_YOUTUBE_DISABLED`) or upstream permission failure |
+| `404` | `NOT_FOUND` | Unknown model (`MODEL_NOT_FOUND`) or unsupported Gemini path |
+| `409` | `ABORTED` | Lifecycle or resource conflict |
+| `422` | `FAILED_PRECONDITION` | Exhausted zero-output `GENERATION_FAILED` (`X-Should-Retry: false`), upstream refusal, or unsupported Deep Think level `3` |
+| `429` | `RESOURCE_EXHAUSTED` | Local concurrency saturation (`GATEWAY_BUSY`) or upstream account quota/rate limit |
+| `500` | `INTERNAL` | Internal gateway fault |
+| `502` / `503` | `UNAVAILABLE` | Upstream protocol/validation/downgrade error, pool unavailable, or service unavailable |
+| `504` | `DEADLINE_EXCEEDED` | Upstream or request deadline timeout |
 
 ## Model aliases and mode verification
 
@@ -176,13 +259,13 @@ Ordinary public `stream: true` requests defer downstream HTTP `200` / SSE header
 
 ### Zero-output terminal operation failure
 
-When an accepted ordinary public turn produces **zero text and zero tool calls** after at least one upstream attempt and any configured internal recovery, allowlisted transport/empty failures (`NATIVE_STREAM_CLOSED_EARLY`, `NATIVE_TURN_TIMEOUT`, `NATIVE_STREAM_RESET`, `NATIVE_CONNECTION_FAILED`, `NATIVE_STREAM_FAILED`, `INCOMPLETE_NATIVE_RESPONSE`, `EMPTY_NATIVE_RESPONSE`) return **`GENERATION_FAILED`** (`HTTP 422` on Chat Completions, `HTTP 400` on Responses) with `X-Should-Retry: false`:
+When an accepted ordinary public turn produces **zero text and zero tool calls** after at least one upstream attempt and any configured internal recovery, allowlisted transport/empty failures (`NATIVE_STREAM_CLOSED_EARLY`, `NATIVE_TURN_TIMEOUT`, `NATIVE_STREAM_RESET`, `NATIVE_CONNECTION_FAILED`, `NATIVE_STREAM_FAILED`, `INCOMPLETE_NATIVE_RESPONSE`, `EMPTY_NATIVE_RESPONSE`) return **`GENERATION_FAILED`** (`HTTP 422` on Chat Completions, `HTTP 400` on Responses, and `HTTP 422` `FAILED_PRECONDITION` in the Google REST error envelope on Gemini GenAI routes) with `X-Should-Retry: false`:
 
 ```json
 {"error":{"message":"Generation ended without output. Gateway recovery is exhausted; this turn has failed.","type":"server_error","param":null,"code":"GENERATION_FAILED","terminal":true,"retryable":false,"client_action":"stop_turn","upstream_code":"NATIVE_TURN_TIMEOUT","upstream_status":504}}
 ```
 
-These status codes prevent supported coding clients from automatically re-running exhausted zero-output turns in a tight loop while keeping the conversation thread intact and imposing no local replay block on subsequent user requests.
+These status codes prevent supported coding clients and official OpenAI / Google GenAI SDKs (`@google/genai` and `google-genai` auto-retry `408`/`429`/`5xx`, not `422`) from automatically re-running exhausted zero-output turns in a tight loop while keeping the conversation thread intact and imposing no local replay block on subsequent user requests.
 
 ### Prompt-tool fence recognition
 
@@ -202,7 +285,7 @@ Caller tools use fenced `tool_call` JSON blocks (`3` or more matching backticks 
 
 ## Errors and event contract
 
-Public API errors use `{ error: { message, type, param, code } }` with sanitized fixed codes—never raw upstream bodies, tokens, or user prompts. Classify errors by `error.code` and `error.type` alongside HTTP status (`400` invalid request / Responses `GENERATION_FAILED`, `401` invalid API key, `403` Origin/CSRF/policy/upstream permission, `409` explicit account-test busy or lifecycle conflict, `413` payload/prompt size limit, `415` content type, `422` Chat `GENERATION_FAILED` or refusal/unsupported thinking mode, `429` local concurrency or upstream quota, `502` upstream protocol/validation/downgrade failure, `503` readiness or session/account pool unavailable).
+OpenAI `/v1/*` API errors use `{ error: { message, type, param, code } }` and Gemini GenAI (`/v1beta/*` and `/v1/models/{model}*`) API errors use the Google REST envelope `{ error: { code, message, status, details } }` with sanitized fixed codes—never raw upstream bodies, tokens, or user prompts. Classify errors by `error.code` (or `details[].reason` on Gemini) alongside HTTP status (`400` invalid request / Responses `GENERATION_FAILED`, `401` invalid API key, `403` Origin/CSRF/policy/upstream permission, `404` unknown Gemini model/path, `409` explicit account-test busy or lifecycle conflict, `413` payload/prompt size limit, `415` content type, `422` Chat/Gemini `GENERATION_FAILED` or refusal/unsupported thinking mode, `429` local concurrency or upstream quota, `502` upstream protocol/validation/downgrade failure, `503` readiness or session/account pool unavailable).
 
 ### Event contract v1
 
@@ -212,6 +295,8 @@ Public API errors use `{ error: { message, type, param, code } }` with sanitized
 | Responses SSE | `response.created` → `response.in_progress` → item/content/argument deltas → item `done` events → `response.completed` (qualified with `incomplete: true` and `incomplete_details`, with `response.error: null`, when interrupted after usable output; `response.incomplete` with `error` and `incomplete_details` when interrupted below the usable gate). |
 | Responses text item | `response.content_part.added` → `response.output_text.delta` → optional `response.output_text.annotation.added` (`url_citation`) → `response.output_text.done` → `response.content_part.done`. |
 | Responses function item | `response.function_call_arguments.delta` → `response.function_call_arguments.done` (preserving `call_id`, optional `namespace`, `name`, and validated `arguments`). |
+| Gemini `:streamGenerateContent` (`?alt=sse`) | `data: <GenerateContentResponse JSON>\n\n` chunks emit incremental `candidates[0].content.parts` text deltas, validated `functionCall` parts, optional `groundingMetadata`, and final `finishReason` + `usageMetadata` with **no `[DONE]` sentinel** (45s SSE keepalive comments allowed). Usable interrupted turns emit `finishReason: "OTHER"` (or `"STOP"` when carrying validated `functionCall` parts) with `finishMessage` (and `X-Gemini-Incomplete: true` when headers have not yet been flushed; never `MAX_TOKENS`). |
+| Gemini `:streamGenerateContent` (JSON array) | Chunked `application/json` array (`[\n{...},\n{...}\n]`) carrying the same `GenerateContentResponse` objects with SSE keepalive comments strictly disabled. |
 
 `usage` reports a gateway heuristic estimate (`estimated: true`, `X-Gemini-Usage: estimated`), computed from the normalized canonical prompt (`ceil(canonicalPromptUtf16Units / 3.5) + imageCount * 258`) for input—naturally excluding stripped reasoning blobs, base64 image URLs, and raw JSON framing—and `ceil(deliveredUtf8Bytes / 3.5)` for output; never official Google billing or token accounting.
 
