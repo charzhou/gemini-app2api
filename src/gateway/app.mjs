@@ -1990,6 +1990,7 @@ export function createGateway({
                       maxImages,
                       maxPromptBytes: maxImagePromptBytes,
                       maxImageGenRefs,
+                      nativeYoutubeEnabled: settings.nativeYoutubeEnabled === true,
                     });
                     if (norm.kind !== "chat") {
                       throw fault("INVALID_REQUEST", 400);
@@ -2027,6 +2028,7 @@ export function createGateway({
             maxImages,
             maxPromptBytes: maxImagePromptBytes,
             maxImageGenRefs,
+            nativeYoutubeEnabled: settings.nativeYoutubeEnabled === true,
           });
           const hasCanonicalRemoteImage =
             normalized.kind === "chat" &&

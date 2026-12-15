@@ -1669,5 +1669,60 @@ test('additional edge cases: ContinuationCache eligibility, OpenAPI schema valid
     'UNSUPPORTED_QUERY_PARAMETER',
     400,
   );
+
+  // 8. /upload/v1beta* and /upload/v1/files* match Gemini paths as unsupported (leaving /v1/files OpenAI)
+  for (const [p, expectedVer] of [
+    ['/upload/v1beta', 'v1beta'],
+    ['/upload/v1beta/files', 'v1beta'],
+    ['/upload/v1beta/files/abc', 'v1beta'],
+    ['/upload/v1/files', 'v1'],
+    ['/upload/v1/files/abc', 'v1'],
+  ]) {
+    assert.equal(isGeminiPath(p), true, p);
+    const parsed = parseGeminiRoute('POST', p, new URL(`http://127.0.0.1${p}`));
+    assert.equal(parsed.action, 'unsupported');
+    assert.equal(parsed.apiVersion, expectedVer);
+    assert.equal(parsed.templatePath, `/${expectedVer}/[unsupported]`);
+  }
+  assert.equal(isGeminiPath('/v1/files'), false);
+
+  // 9. isGoogleFilesApiUri rejects /v1alpha/files/* and /upload/v1{,beta}/files/* with 400 UNSUPPORTED_FILE_URI
+  for (const badFilesUri of [
+    'https://generativelanguage.googleapis.com/v1alpha/files/abc123',
+    'https://generativelanguage.googleapis.com/upload/v1beta/files/abc123',
+    'https://generativelanguage.googleapis.com/upload/v1/files',
+  ]) {
+    failWith(
+      () =>
+        normalizeGeminiGenerateRequest(
+          { contents: [{ parts: [{ fileData: { fileUri: badFilesUri } }] }] },
+          { modelParam: 'gemini-neon' },
+        ),
+      'UNSUPPORTED_FILE_URI',
+      400,
+    );
+  }
+
+  // 10. nativeYoutubeEnabled: false fails fast with 403 NATIVE_YOUTUBE_DISABLED even on disallowed modes
+  failWith(
+    () =>
+      normalizeGeminiGenerateRequest(
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: 'Summarize' },
+                { fileData: { mimeType: 'video/mp4', fileUri: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' } },
+              ],
+            },
+          ],
+          generationConfig: { thinkingConfig: { thinkingLevel: 'LOW' } },
+        },
+        { modelParam: 'gemini-carbon', nativeYoutubeEnabled: false },
+      ),
+    'NATIVE_YOUTUBE_DISABLED',
+    403,
+  );
 });
 

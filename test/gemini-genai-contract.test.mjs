@@ -497,6 +497,23 @@ test("models listing, pagination, getModel, 404/405, and strict OpenAI GET /v1/m
   const unsupportedErr = await unsupportedRes.json();
   assert.equal(unsupportedErr.error.status, "NOT_FOUND");
 
+  // Files API /upload/v1beta/files and /upload/v1/files return Google REST 404 NOT_FOUND (including non-admin Host)
+  for (const uploadPath of ["/upload/v1beta/files", "/upload/v1/files"]) {
+    const uploadRes = await f.request(uploadPath, {
+      method: "POST",
+      body: {},
+      headers: {
+        Host: "gateway.example.internal:18989",
+        "x-goog-api-key": f.key.key,
+      },
+    });
+    assert.equal(uploadRes.status, 404, uploadPath);
+    const uploadErr = await uploadRes.json();
+    assert.equal(uploadErr.error.code, 404);
+    assert.equal(uploadErr.error.status, "NOT_FOUND");
+    assert.equal(uploadErr.error.details[0].reason, "ENDPOINT_NOT_FOUND");
+  }
+
   const wrongMethodRes = await f.request("/v1beta/models", {
     method: "POST",
     body: {},
@@ -800,6 +817,20 @@ test("multimodal inlineData (PNG + PDF) uploads cleanly and fileData enforces al
   assert.equal(blockedYtErr.error.status, "PERMISSION_DENIED");
   assert.equal(blockedYtErr.error.details[0].reason, "NATIVE_YOUTUBE_DISABLED");
 
+  // YouTube fileData on disallowed model/thinkingLevel while disabled STILL fails fast 403 NATIVE_YOUTUBE_DISABLED (parity with /v1/chat/completions)
+  for (const [modelPath, extraConfig] of [
+    ["/v1beta/models/gemini-carbon:generateContent", {}],
+    ["/v1beta/models/gemini-neon:generateContent", { generationConfig: { thinkingConfig: { thinkingLevel: "LOW" } } }],
+  ]) {
+    const blockedDisallowedModeRes = await f.gemini(modelPath, {
+      body: { ...ytBody, ...extraConfig },
+    });
+    assert.equal(blockedDisallowedModeRes.status, 403, modelPath);
+    const err = await blockedDisallowedModeRes.json();
+    assert.equal(err.error.status, "PERMISSION_DENIED");
+    assert.equal(err.error.details[0].reason, "NATIVE_YOUTUBE_DISABLED");
+  }
+
   // 4. Enable allowRemoteImages and nativeYoutubeEnabled via Admin API
   const patchRes = await f.admin("settings", {
     method: "PATCH",
@@ -845,10 +876,13 @@ test("multimodal inlineData (PNG + PDF) uploads cleanly and fileData enforces al
   assert.equal(videoMetaRes.status, 400);
   assert.equal((await videoMetaRes.json()).error.details[0].reason, "UNSUPPORTED_PARAMETER");
 
-  // gs:// and Google Files API URIs rejected 400 UNSUPPORTED_FILE_URI
+  // gs:// and Google Files API URIs (v1, v1beta, v1alpha, upload) rejected 400 UNSUPPORTED_FILE_URI
   for (const badUri of [
     "gs://my-bucket/sample.png",
     "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+    "https://generativelanguage.googleapis.com/v1alpha/files/abc123",
+    "https://generativelanguage.googleapis.com/upload/v1beta/files/abc123",
+    "https://generativelanguage.googleapis.com/upload/v1/files",
   ]) {
     const res = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
       body: {

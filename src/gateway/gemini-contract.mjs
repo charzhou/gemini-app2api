@@ -180,12 +180,21 @@ function resolveGeminiModelId(rawModel) {
 // 1. Path detection & route parsing
 // ---------------------------------------------------------------------------
 
-/** Returns true for Gemini GenAI paths (`/v1beta`, `/v1beta/...`, `/v1/models/...`).
+/** Returns true for Gemini GenAI paths (`/v1beta`, `/v1beta/...`, `/v1/models/...`,
+ * `/upload/v1beta`, `/upload/v1beta/...`, `/upload/v1/files`, `/upload/v1/files/...`).
  * Strictly false for exact `/v1/models` (OpenAI list) and other `/v1/*` routes.
  */
 export function isGeminiPath(pathname) {
   if (typeof pathname !== 'string') return false;
-  return pathname === '/v1beta' || pathname.startsWith('/v1beta/') || pathname.startsWith('/v1/models/');
+  return (
+    pathname === '/v1beta' ||
+    pathname.startsWith('/v1beta/') ||
+    pathname.startsWith('/v1/models/') ||
+    pathname === '/upload/v1beta' ||
+    pathname.startsWith('/upload/v1beta/') ||
+    pathname === '/upload/v1/files' ||
+    pathname.startsWith('/upload/v1/files/')
+  );
 }
 
 function parseSearchParams(url) {
@@ -253,6 +262,24 @@ function safeDecodeModelActionTail(rawTail) {
  */
 export function parseGeminiRoute(method, pathname, url = null) {
   if (!isGeminiPath(pathname)) return null;
+  if (pathname === '/upload/v1beta' || pathname.startsWith('/upload/v1beta/')) {
+    return {
+      apiVersion: 'v1beta',
+      action: 'unsupported',
+      model: null,
+      templatePath: '/v1beta/[unsupported]',
+      streamFormat: null,
+    };
+  }
+  if (pathname === '/upload/v1/files' || pathname.startsWith('/upload/v1/files/')) {
+    return {
+      apiVersion: 'v1',
+      action: 'unsupported',
+      model: null,
+      templatePath: '/v1/[unsupported]',
+      streamFormat: null,
+    };
+  }
   const upperMethod = typeof method === 'string' ? method.toUpperCase() : '';
   const match = /^\/(v1beta|v1)(?:\/(.*))?$/.exec(pathname);
   if (!match) return null;
@@ -1366,7 +1393,7 @@ function isGoogleFilesApiUri(rawUrl) {
     return false;
   }
   const host = parsed.hostname.toLowerCase();
-  if (host === 'generativelanguage.googleapis.com' && /^\/v1(?:beta)?\/files\//i.test(parsed.pathname)) {
+  if (host === 'generativelanguage.googleapis.com' && /^\/(?:upload\/)?v1(?:alpha|beta)?\/files(?:\/|$)/i.test(parsed.pathname)) {
     return true;
   }
   return false;
@@ -1545,6 +1572,7 @@ export function normalizeGeminiGenerateRequest(
     maxImages = MAX_IMAGES,
     maxPromptBytes = MAX_IMAGE_GEN_PROMPT_BYTES,
     maxImageGenRefs = MAX_IMAGE_GEN_REFERENCE_IMAGES,
+    nativeYoutubeEnabled = undefined,
   } = {},
 ) {
   if (!plainObject(body)) fail('INVALID_REQUEST', 400);
@@ -2037,6 +2065,9 @@ export function normalizeGeminiGenerateRequest(
   }
 
   // Native Search & Native YouTube compatibility guards.
+  if (nativeYoutube && nativeYoutubeEnabled === false) {
+    fail('NATIVE_YOUTUBE_DISABLED', 403);
+  }
   if (googleSearch && nativeYoutube) {
     fail('NATIVE_TOOL_CONFLICT', 400);
   }
