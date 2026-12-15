@@ -3,6 +3,8 @@ import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-res
 import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.mjs";
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
+import { collectImageInputs } from "../image-input.mjs";
+import { NATIVE_ATTACHMENT_EXTENSIONS, attachmentKindForMime } from "../../native-wire/robin-current.mjs";
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 128;
 export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 8;
@@ -29,8 +31,41 @@ function normalizeToolCallIdForPrefixKey(id) {
   return GATEWAY_STRICT_TOOL_CALL_ID_RE.test(id) ? `call_${id.slice(4)}` : id;
 }
 
-function normalizeMessageForPrefixKey(message) {
+const ATTACHMENT_PART_TYPES = new Set(["image_url", "input_audio", "video_url", "file"]);
+
+function normalizeMessageForPrefixKey(message, attachmentState = null) {
   const role = message.role;
+  if (Array.isArray(message.content)) {
+    const parts = [];
+    let hasAttachment = false;
+    for (const part of message.content) {
+      if (!part || typeof part !== "object") return null;
+      if (part.type === "text") {
+        if (typeof part.text !== "string") return null;
+        parts.push({ type: "text", text: part.text });
+        continue;
+      }
+      if (!ATTACHMENT_PART_TYPES.has(part.type)) return null;
+      if (role !== "user" || !attachmentState) return null;
+      const item = attachmentState.items[attachmentState.cursor++];
+      if (!item || !Buffer.isBuffer(item.data)) return null;
+      hasAttachment = true;
+      const kind = item.kind ?? attachmentKindForMime(item.mimeType) ?? "image";
+      const sha256 = crypto.createHash("sha256").update(item.data).digest("hex");
+      parts.push({
+        type: part.type,
+        kind,
+        mimeType: typeof item.mimeType === "string" ? item.mimeType : "",
+        ...(part.type === "file" && typeof part.file?.filename === "string" ? { filename: part.file.filename } : {}),
+        bytes: item.data.length,
+        sha256,
+      });
+    }
+    if (!hasAttachment) {
+      return { role, content: parts.map((p) => p.text).join("") };
+    }
+    return { role, parts };
+  }
   const content = typeof message.content === "string" ? message.content : "";
   if (role === "tool") {
     return { role, tool_call_id: normalizeToolCallIdForPrefixKey(message.tool_call_id), content };
@@ -63,16 +98,36 @@ function hashContinuationPrefix(policyHash, normalizedMessages) {
  * continuation prefix caching (`temporaryChat: true`, Gateway Only).
  */
 export function buildContinuationPlan(body, { compiledPolicy, allowNoStore = false } = {}) {
-  const ineligible = { eligible: false, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null, deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0, computeNextPrefixHash: () => null };
+  const ineligible = {
+    eligible: false,
+    canHit: false,
+    canSeed: false,
+    lastAssistantIdx: -1,
+    prefixHash: null,
+    deltaMessages: null,
+    deltaImages: null,
+    deltaPrompt: null,
+    fullPromptChars: 0,
+    deltaPromptChars: 0,
+    prefixImageCount: 0,
+    prefixAttachmentBytes: 0,
+    computeNextPrefixHash: () => null,
+  };
   if (!body || typeof body !== "object") return ineligible;
   if ((!allowNoStore && body.store === false) || body.native_search || body.native_youtube || body.response_format) return ineligible;
   const resolvedModel = canonicalModel(body.model);
   if (resolvedModel === "gemini-auto" || !NATIVE_MODELS.includes(resolvedModel)) return ineligible;
   if (!Array.isArray(body.messages) || body.messages.length === 0) return ineligible;
   const seenNormalizedCallIds = new Map();
+  let hasAnyArrayContent = false;
   for (const msg of body.messages) {
     if (Array.isArray(msg?.content)) {
-      if (msg.content.some((part) => part?.type === "image_url" || part?.type === "input_image" || part?.type === "input_audio" || part?.type === "video_url" || part?.type === "file" || part?.type === "input_file")) return ineligible;
+      hasAnyArrayContent = true;
+      for (const part of msg.content) {
+        if (!part || typeof part !== "object") return ineligible;
+        if (part.type === "text") continue;
+        if (!ATTACHMENT_PART_TYPES.has(part.type)) return ineligible;
+      }
     }
     if (msg?.role === "assistant" && Array.isArray(msg.tool_calls)) {
       for (const call of msg.tool_calls) {
@@ -86,7 +141,20 @@ export function buildContinuationPlan(body, { compiledPolicy, allowNoStore = fal
     }
   }
   const built = body[CANONICAL_BUILT] ?? null;
-  if (built?.images?.length > 0) return ineligible;
+  let resolvedAttachments = [];
+  if (built && Array.isArray(built.images)) {
+    resolvedAttachments = built.images;
+  } else if (hasAnyArrayContent) {
+    try {
+      resolvedAttachments = collectImageInputs(body.messages).images;
+    } catch {
+      return ineligible;
+    }
+  }
+  // Fail closed on remote HTTP(S) image URLs (content can mutate between turns).
+  if (resolvedAttachments.some((item) => !item || !Buffer.isBuffer(item.data))) {
+    return ineligible;
+  }
 
   let lastAssistantIdx = -1;
   for (let i = body.messages.length - 1; i >= 0; i--) {
@@ -111,13 +179,27 @@ export function buildContinuationPlan(body, { compiledPolicy, allowNoStore = fal
     namespaces: identities?.size ? [...identities.entries()] : null,
   })).digest("hex");
 
-  const normalizedAll = body.messages.map(normalizeMessageForPrefixKey);
+  const attachmentState = { items: resolvedAttachments, cursor: 0 };
+  const normalizedAll = [];
+  let prefixAttachmentCount = 0;
+  for (let i = 0; i < body.messages.length; i++) {
+    const normalized = normalizeMessageForPrefixKey(body.messages[i], attachmentState);
+    if (!normalized) return ineligible;
+    normalizedAll.push(normalized);
+    if (i === lastAssistantIdx) {
+      prefixAttachmentCount = attachmentState.cursor;
+    }
+  }
+  if (attachmentState.cursor !== resolvedAttachments.length) return ineligible;
   const fullPromptChars = built?.messages?.[0]?.content?.length ?? 0;
 
   let canHit = false;
   let prefixHash = null;
   let deltaPrompt = null;
   let deltaMessages = null;
+  let deltaImages = null;
+  let prefixImageCount = 0;
+  let prefixAttachmentBytes = 0;
 
   if (lastAssistantIdx >= 0) {
     const rawDelta = body.messages.slice(lastAssistantIdx + 1);
@@ -128,14 +210,32 @@ export function buildContinuationPlan(body, { compiledPolicy, allowNoStore = fal
       (prevAssistant?.tool_calls ?? []).forEach((call, index) => {
         if (call?.id) callIndexById.set(call.id, { index, name: call.function?.name ?? "" });
       });
+      const prefixAttachments = resolvedAttachments.slice(0, prefixAttachmentCount);
+      const nextDeltaImages = resolvedAttachments.slice(prefixAttachmentCount);
       const renderedParts = [];
       let hasToolResults = false;
+      let deltaAttIdx = 0;
       for (const msg of rawDelta) {
-        const content = typeof msg.content === "string" ? msg.content : "";
         if (msg.role === "user") {
-          renderedParts.push("[User]\n" + content);
+          let renderedUser;
+          if (Array.isArray(msg.content)) {
+            renderedUser = msg.content.map((part) => {
+              if (part.type === "text") return part.text;
+              const item = nextDeltaImages[deltaAttIdx++];
+              const kind = item.kind ?? attachmentKindForMime(item.mimeType) ?? "image";
+              const extension = (typeof item.mimeType === "string" && Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, item.mimeType))
+                ? NATIVE_ATTACHMENT_EXTENSIONS[item.mimeType]
+                : kind;
+              // Match imageAttachments(deltaImages) 1-based naming within this wire turn.
+              return `\n[Attached user ${kind} ${deltaAttIdx}: ${kind}-${deltaAttIdx}.${extension}]\n`;
+            }).join("");
+          } else {
+            renderedUser = typeof msg.content === "string" ? msg.content : "";
+          }
+          renderedParts.push("[User]\n" + renderedUser);
         } else {
           hasToolResults = true;
+          const content = typeof msg.content === "string" ? msg.content : "";
           const linked = callIndexById.get(msg.tool_call_id);
           renderedParts.push(formatCallerToolResult({
             toolCallId: msg.tool_call_id,
@@ -144,16 +244,21 @@ export function buildContinuationPlan(body, { compiledPolicy, allowNoStore = fal
           }));
         }
       }
-      const tail = policy.enabled
-        ? buildToolTailReminder(policy, false)
-        : (hasToolResults ? "\n\n" + buildToolInstruction([], "none") : "");
-      deltaPrompt = renderedParts.join("\n\n") + tail;
-      if (Buffer.byteLength(deltaPrompt, "utf8") <= PROMPT_MAX_BYTES) {
-        canHit = true;
-        prefixHash = hashContinuationPrefix(policyHash, normalizedAll.slice(0, lastAssistantIdx + 1));
-        deltaMessages = [{ role: "user", content: deltaPrompt }];
-      } else {
-        deltaPrompt = null;
+      if (deltaAttIdx === nextDeltaImages.length) {
+        const tail = policy.enabled
+          ? buildToolTailReminder(policy, false)
+          : (hasToolResults ? "\n\n" + buildToolInstruction([], "none") : "");
+        deltaPrompt = renderedParts.join("\n\n") + tail;
+        if (Buffer.byteLength(deltaPrompt, "utf8") <= PROMPT_MAX_BYTES) {
+          canHit = true;
+          prefixHash = hashContinuationPrefix(policyHash, normalizedAll.slice(0, lastAssistantIdx + 1));
+          deltaMessages = [{ role: "user", content: deltaPrompt }];
+          deltaImages = nextDeltaImages;
+          prefixImageCount = prefixAttachments.filter((item) => !item.kind || item.kind === "image").length;
+          prefixAttachmentBytes = prefixAttachments.reduce((sum, item) => sum + (item.data?.length ?? 0), 0);
+        } else {
+          deltaPrompt = null;
+        }
       }
     }
   }
@@ -165,9 +270,12 @@ export function buildContinuationPlan(body, { compiledPolicy, allowNoStore = fal
     lastAssistantIdx,
     prefixHash,
     deltaMessages,
+    deltaImages,
     deltaPrompt,
     fullPromptChars,
     deltaPromptChars: deltaPrompt ? deltaPrompt.length : 0,
+    prefixImageCount,
+    prefixAttachmentBytes,
     computeNextPrefixHash(assistantMessage) {
       if (!assistantMessage || assistantMessage.role !== "assistant") return null;
       return hashContinuationPrefix(policyHash, [...normalizedAll, normalizeMessageForPrefixKey(assistantMessage)]);

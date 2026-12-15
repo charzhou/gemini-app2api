@@ -314,14 +314,18 @@ export class NativeDirectProvider {
     // Never seed/capture continuation when a retry appended toolRecoveryInstruction,
     // because the upstream prompt diverges from the client's canonical history.
     const captureContinuation = Boolean((context.captureContinuation === true && !recoveryInstruction) || continuationRequest);
-    if (
+    const useContinuationDelta = Boolean(
       continuationRequest &&
       Array.isArray(context.wireMessages) &&
       context.wireMessages.length === 1 &&
       !recoveryInstruction &&
-      images.length === 0
-    ) {
+      (Array.isArray(context.wireImages) ? true : images.length === 0),
+    );
+    if (useContinuationDelta) {
       messages = context.wireMessages;
+      if (Array.isArray(context.wireImages)) {
+        images = context.wireImages;
+      }
     } else {
       messages = appendRecovery(messages);
     }

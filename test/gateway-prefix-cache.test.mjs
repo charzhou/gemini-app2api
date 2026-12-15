@@ -992,3 +992,134 @@ test("allowPrefixCacheNoStore enables in-memory prefix cache for store:false Res
   assert.equal(seenTurns[1].text.includes("xxxx"), false);
   assert.ok(seenTurns[1].text.includes("Follow up question"));
 });
+
+test("prefix cache supports inline images/PDFs with content-hashed keys, delta-only uploads, and safe fallback", async (t) => {
+  const f = await fixture({ accountCount: 1, allowPrefixCacheNoStore: true });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  // Valid minimal 1x1 PNGs with distinct pixel bytes (red vs blue)
+  const pngRed = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+  const pngBlue = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+  const pdfDoc = "data:application/pdf;base64," + Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n").toString("base64");
+
+  let turn = 0;
+  const seenTurns = [];
+  f.app.provider.openTurn = (_token, opts) => {
+    turn++;
+    const n = turn;
+    seenTurns.push({
+      continued: Boolean(opts.continuation),
+      text: opts.messages.map((m) => m.content).join("\n"),
+      imageCount: (opts.images ?? []).length,
+      mimes: (opts.images ?? []).map((img) => img.mimeType),
+    });
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          if (n === 4) {
+            // Simulate stale continuation handle on Turn 4 -> must fall back to Full Replay with ALL 2 attachments
+            const stale = Object.assign(new Error("stale"), { code: "NATIVE_HTTP_REJECTED", status: 502 });
+            throw stale;
+          }
+          const convId = n >= 5 ? "c_mm_reseeded" : "c_mm_1";
+          yield { type: "frame", bytes: contFrame(convId, `t_${n}`) };
+          yield { type: "frame", bytes: responseFrame(`MM_REPLY_${n}`, { convId }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  // Turn 1: inline PNG -> seed with 1 image
+  const r1 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [{ role: "user", content: [{ type: "text", text: "Describe image" }, { type: "image_url", image_url: { url: pngRed } }] }],
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  await r1.json();
+  assert.equal(seenTurns[0].continued, false);
+  assert.equal(seenTurns[0].imageCount, 1);
+
+  // Turn 2: text-only follow-up referencing same red PNG -> hit with 0 wire attachments!
+  const r2 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "Describe image" }, { type: "image_url", image_url: { url: pngRed } }] },
+      { role: "assistant", content: "MM_REPLY_1" },
+      { role: "user", content: "What color was it?" },
+    ],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  const j2 = await r2.json();
+  assert.ok((j2.usage?.prompt_tokens_details?.cached_tokens ?? 0) >= 258);
+  assert.equal(seenTurns[1].continued, true);
+  assert.equal(seenTurns[1].imageCount, 0);
+
+  // Turn 3: append a NEW PDF attachment -> hit sending ONLY the new PDF (1 wire attachment, numbered document-1.pdf)
+  const r3 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "Describe image" }, { type: "image_url", image_url: { url: pngRed } }] },
+      { role: "assistant", content: "MM_REPLY_1" },
+      { role: "user", content: "What color was it?" },
+      { role: "assistant", content: "MM_REPLY_2" },
+      { role: "user", content: [{ type: "text", text: "Also read PDF" }, { type: "file", file: { filename: "spec.pdf", file_data: pdfDoc } }] },
+    ],
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
+  await r3.json();
+  assert.equal(seenTurns[2].continued, true);
+  assert.equal(seenTurns[2].imageCount, 1);
+  assert.deepEqual(seenTurns[2].mimes, ["application/pdf"]);
+  assert.ok(seenTurns[2].text.includes("[Attached user document 1: document-1.pdf]"));
+
+  // Turn 4: stale handle -> fallback must replay FULL history with BOTH attachments (PNG + PDF)
+  const r4 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "Describe image" }, { type: "image_url", image_url: { url: pngRed } }] },
+      { role: "assistant", content: "MM_REPLY_1" },
+      { role: "user", content: "What color was it?" },
+      { role: "assistant", content: "MM_REPLY_2" },
+      { role: "user", content: [{ type: "text", text: "Also read PDF" }, { type: "file", file: { filename: "spec.pdf", file_data: pdfDoc } }] },
+      { role: "assistant", content: "MM_REPLY_3" },
+      { role: "user", content: "Final summary" },
+    ],
+  });
+  assert.equal(r4.status, 200);
+  assert.equal(r4.headers.get("x-gemini-prefix-cache"), "fallback");
+  const j4 = await r4.json();
+  assert.equal(j4.usage.prompt_tokens_details, undefined);
+  assert.equal(seenTurns[3].continued, true);
+  assert.equal(seenTurns[3].imageCount, 0);
+  assert.equal(seenTurns[4].continued, false);
+  assert.equal(seenTurns[4].imageCount, 2);
+  assert.deepEqual(seenTurns[4].mimes, ["image/png", "application/pdf"]);
+
+  // Swapping red PNG for blue PNG with identical text MUST MISS (zero cross-image collision)!
+  const rSwap = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "Describe image" }, { type: "image_url", image_url: { url: pngBlue } }] },
+      { role: "assistant", content: "MM_REPLY_1" },
+      { role: "user", content: "What color was it?" },
+    ],
+  });
+  assert.equal(rSwap.status, 200);
+  assert.equal(rSwap.headers.get("x-gemini-prefix-cache"), "miss");
+  await rSwap.json();
+  assert.equal(seenTurns[5].continued, false);
+  assert.equal(seenTurns[5].imageCount, 1);
+
+  // Remote HTTP(S) image URL must remain fail-closed bypass
+  const remotePlan = buildContinuationPlan({
+    model: "gemini-neon",
+    messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/pic.png" } }] }],
+  });
+  assert.equal(remotePlan.eligible, false);
+});

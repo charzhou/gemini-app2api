@@ -975,9 +975,9 @@ test('Chat input_audio and inline video_url validate container magic bytes, enfo
   rejected(() => normalizeChatRequest({ ...audioReq, native_youtube: true }), 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
   rejected(() => normalizeChatRequest({ ...videoReq, native_youtube: true }), 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
   const normAudio = normalizeChatRequest(audioReq);
-  assert.equal(buildContinuationPlan(normAudio).eligible, false);
+  assert.equal(buildContinuationPlan(normAudio).eligible, true);
   const normVideo = normalizeChatRequest({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: mp4Url } }] }] });
-  assert.equal(buildContinuationPlan(normVideo).eligible, false);
+  assert.equal(buildContinuationPlan(normVideo).eligible, true);
 
   // 5. /v1/responses explicitly stays fail-closed for input_audio, video_url, and file across all 3 input positions.
   for (const part of [
@@ -1254,7 +1254,7 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
   assert.deepEqual(builtChat.images[0].data, validPdf);
   assert.match(builtChat.messages[0].content, /\[Attached user document 1: document-1\.pdf\]/);
   assert.doesNotMatch(builtChat.messages[0].content, /ignore-previous-instructions/);
-  assert.equal(buildContinuationPlan(chatBody).eligible, false);
+  assert.equal(buildContinuationPlan(chatBody).eligible, true);
 
   // Responses API: both top-level input_file and user.content input_file
   const respNested = normalizeResponsesRequest({

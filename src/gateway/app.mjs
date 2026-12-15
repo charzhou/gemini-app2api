@@ -792,12 +792,14 @@ export function createGateway({
             deltaAttemptedOnLease = true;
             const fullWireStr = canonical[CANONICAL_BUILT]?.messages?.[0]?.content ?? "";
             const savedChars = Math.max(0, continuationPlan.fullPromptChars - continuationPlan.deltaPromptChars);
-            const savedBytes = Math.max(0, Buffer.byteLength(fullWireStr, "utf8") - Buffer.byteLength(continuationPlan.deltaPrompt ?? "", "utf8"));
-            delivery.setCachedPromptChars(savedChars);
+            const savedBytes = Math.max(0, Buffer.byteLength(fullWireStr, "utf8") - Buffer.byteLength(continuationPlan.deltaPrompt ?? "", "utf8"))
+              + (continuationPlan.prefixAttachmentBytes ?? 0);
+            delivery.setCachedPromptChars(savedChars, continuationPlan.prefixImageCount ?? 0);
             try {
               const deltaResult = await provider.runTurn(acc, canonical, event => delivery.accept(event), {
                 ...baseTurnOptions,
                 wireMessages: continuationPlan.deltaMessages,
+                wireImages: continuationPlan.deltaImages,
                 continuation: { bytes: lease.contBytes, expectedConvId: lease.convId },
                 captureContinuation: true,
               });
