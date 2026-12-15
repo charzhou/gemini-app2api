@@ -45,7 +45,7 @@ import {
   resolveMaxImages,
 } from '../image-input.mjs';
 import { parseRemoteImageUrl } from '../image-url.mjs';
-import { estimateUsage, TOKENS_PER_IMAGE } from '../openai-usage.mjs';
+import { estimateUsage, toGeminiCountTokensResponse } from '../openai-usage.mjs';
 import {
   MAX_IMAGE_GEN_PROMPT_BYTES,
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
@@ -2187,16 +2187,5 @@ export function normalizeGeminiCountTokensRequest(body, { modelParam, maxImages 
       : (normalized.imageCount ?? 0);
 
   const usage = estimateUsage({ promptChars, imageCount, outputBytes: 0 });
-  const totalTokens = usage.prompt_tokens;
-  const imageTokens = imageCount * TOKENS_PER_IMAGE;
-  const textTokens = Math.max(0, totalTokens - imageTokens);
-
-  const promptTokensDetails = [];
-  if (textTokens > 0) promptTokensDetails.push({ modality: 'TEXT', tokenCount: textTokens });
-  if (imageTokens > 0) promptTokensDetails.push({ modality: 'IMAGE', tokenCount: imageTokens });
-
-  return {
-    totalTokens,
-    ...(promptTokensDetails.length ? { promptTokensDetails } : {}),
-  };
+  return toGeminiCountTokensResponse(usage, { imageCount });
 }

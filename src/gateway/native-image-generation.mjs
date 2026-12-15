@@ -19,6 +19,7 @@ import { PROMPT_MAX_BYTES } from '../openai-contract.mjs';
 import { fault } from './oauth-client-defaults.mjs';
 import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.mjs';
 import { uploadNativeImages as defaultUploadNativeImages, resolveNativeImageAttachments } from './image-upload.mjs';
+import { downloadRemoteImages as defaultDownloadRemoteImages } from './image-download.mjs';
 import {
   consumeNativeMediaTurn,
   DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
@@ -557,6 +558,7 @@ export async function generateNativeImageAsset(
     postCompleteGraceMs = DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
     postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
     uploadImages = defaultUploadNativeImages,
+    downloadImages = defaultDownloadRemoteImages,
     openTurn = defaultOpenDirectTurn,
     onGenerationCommitted,
     diagnostics,
@@ -578,9 +580,17 @@ export async function generateNativeImageAsset(
   let uploadedImages = [];
   let usedCachedKeys = [];
   if (Array.isArray(normalizedRequest.images) && normalizedRequest.images.length > 0) {
+    let refImages = normalizedRequest.images;
+    if (refImages.some((item) => item && typeof item.url === 'string')) {
+      const downloadBudgetMs = Math.max(1, Math.min(remainingMs(), 30_000));
+      refImages = await downloadImages(refImages, {
+        ...(signal ? { signal } : {}),
+        timeoutMs: downloadBudgetMs,
+      });
+    }
     diagnostics?.startUpload?.();
     const uploadTimeoutMs = Math.max(1, Math.min(remainingMs(), 60_000));
-    const resolved = await resolveNativeImageAttachments(accessToken, normalizedRequest.images, {
+    const resolved = await resolveNativeImageAttachments(accessToken, refImages, {
       accountId,
       blobCache,
       uploadImages,
@@ -783,6 +793,7 @@ export async function runNativeImageGeneration(
     postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
     refreshAccessToken,
     uploadImages = defaultUploadNativeImages,
+    downloadImages = defaultDownloadRemoteImages,
     openTurn = defaultOpenDirectTurn,
     downloadImage = downloadGeneratedImage,
     onGenerationCommitted,
@@ -800,6 +811,7 @@ export async function runNativeImageGeneration(
     postCompleteGraceMs,
     postAssetIdleMs,
     uploadImages,
+    downloadImages,
     openTurn,
     onGenerationCommitted,
     diagnostics,

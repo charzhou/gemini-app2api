@@ -4,7 +4,7 @@
  */
 import crypto from 'node:crypto';
 import { plainObject, protocolError as fault, parseBoundedJson } from '../tool-protocol.mjs';
-import { estimateUsage as estimateTokenUsage, TOKENS_PER_IMAGE } from '../openai-usage.mjs';
+import { estimateUsage as estimateTokenUsage, toGeminiUsageMetadata, TOKENS_PER_IMAGE } from '../openai-usage.mjs';
 import { canCompleteInterruptedOutput } from './output-recovery.mjs';
 import { geminiErrorPayload } from './gemini-contract.mjs';
 
@@ -65,17 +65,6 @@ async function writeChunk(res, chunk, signal = null, writeTimeoutMs = 30000, onW
     if (res.destroyed || res.writableEnded) close();
     else if (signal?.aborted) onAbort();
   });
-}
-
-function formatGeminiUsageMetadata(usage) {
-  if (!usage) return undefined;
-  const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0;
-  return {
-    promptTokenCount: usage.prompt_tokens,
-    candidatesTokenCount: usage.completion_tokens,
-    totalTokenCount: usage.total_tokens,
-    ...(cached > 0 ? { cachedContentTokenCount: cached } : {}),
-  };
 }
 
 function toGeminiFunctionCallPart(call) {
@@ -457,7 +446,7 @@ export function createGeminiResponseDelivery(optionsOrRes = {}, maybeOptions = n
       content = resultContent;
       calls = [...resultCalls];
       bytes = outputBytes;
-      const usageMetadata = formatGeminiUsageMetadata(estimateUsage(outputBytes));
+      const usageMetadata = toGeminiUsageMetadata(estimateUsage(outputBytes));
       lastEmittedUsage = usageMetadata;
       const parts = [];
       if (resultContent.length > 0) parts.push({ text: resultContent });
@@ -529,7 +518,7 @@ export function createGeminiResponseDelivery(optionsOrRes = {}, maybeOptions = n
       publishedLength = content.length;
       publishedBytes += Buffer.byteLength(remainingText);
     }
-    const usageMetadata = formatGeminiUsageMetadata(estimateUsage());
+    const usageMetadata = toGeminiUsageMetadata(estimateUsage());
     lastEmittedUsage = usageMetadata;
 
     const finalParts = remainingText.length > 0 ? [{ text: remainingText }] : [];
@@ -605,7 +594,7 @@ export function createGeminiResponseDelivery(optionsOrRes = {}, maybeOptions = n
       content = partialContent;
       calls = [...partialCalls];
       bytes = partialBytes;
-      const usageMetadata = formatGeminiUsageMetadata(estimateUsage(partialBytes));
+      const usageMetadata = toGeminiUsageMetadata(estimateUsage(partialBytes));
       lastEmittedUsage = usageMetadata;
       const parts = [];
       if (partialContent.length > 0) parts.push({ text: partialContent });
@@ -643,7 +632,7 @@ export function createGeminiResponseDelivery(optionsOrRes = {}, maybeOptions = n
         publishedLength = content.length;
         publishedBytes += Buffer.byteLength(remainingText);
       }
-      const usageMetadata = formatGeminiUsageMetadata(estimateUsage());
+      const usageMetadata = toGeminiUsageMetadata(estimateUsage());
       lastEmittedUsage = usageMetadata;
       await emitChunk(
         buildResponseChunk({
@@ -775,11 +764,11 @@ export function buildGeminiImageResponse({
     outputBytes: textBytes,
   });
   const imageOutTokens = images.length * TOKENS_PER_IMAGE;
-  const usageMetadata = {
-    promptTokenCount: baseUsage.prompt_tokens,
-    candidatesTokenCount: baseUsage.completion_tokens + imageOutTokens,
-    totalTokenCount: baseUsage.prompt_tokens + baseUsage.completion_tokens + imageOutTokens,
-  };
+  const usageMetadata = toGeminiUsageMetadata({
+    prompt_tokens: baseUsage.prompt_tokens,
+    completion_tokens: baseUsage.completion_tokens + imageOutTokens,
+    total_tokens: baseUsage.prompt_tokens + baseUsage.completion_tokens + imageOutTokens,
+  });
 
   const payload = {
     candidates: [

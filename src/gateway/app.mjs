@@ -28,6 +28,20 @@ import { NativeDiagnostic, observeNative } from './native-diagnostic.mjs';
 import { createRequestTimings } from './request-timings.mjs';
 import { createResponseDelivery } from './response-delivery.mjs';
 import {
+  isGeminiPath,
+  parseGeminiRoute,
+  geminiErrorPayload,
+  geminiErrorStatus,
+  listGeminiModels,
+  getGeminiModel,
+  normalizeGeminiGenerateRequest,
+  normalizeGeminiCountTokensRequest,
+} from './gemini-contract.mjs';
+import {
+  createGeminiResponseDelivery,
+  writeGeminiImageResponse,
+} from './gemini-delivery.mjs';
+import {
   SUPPORTED_MCP_PROTOCOL_VERSIONS,
   buildMcpToolDefinitions,
   createMcpDispatcher,
@@ -588,7 +602,21 @@ export function createGateway({
     req,
     res,
     body,
-    { owner, route, playground = false, mcp = false, accountTestId = null, canonical: preNormalized = null, identity: preIdentity = null, admissionGrant = null, continuationPlan: preContinuationPlan = null } = {},
+    {
+      owner,
+      route,
+      playground = false,
+      mcp = false,
+      accountTestId = null,
+      canonical: preNormalized = null,
+      identity: preIdentity = null,
+      admissionGrant = null,
+      continuationPlan: preContinuationPlan = null,
+      geminiStreamFormat = null,
+      geminiTemplatePath = null,
+      geminiIgnoredParameters = null,
+      geminiIgnoredTokenParameters = null,
+    } = {},
   ) {
     let grant = admissionGrant;
     const releaseGrant = () => {
@@ -621,7 +649,7 @@ export function createGateway({
         throw fault("REMOTE_IMAGES_DISABLED", 403);
       if (canonical.native_youtube && settings.nativeYoutubeEnabled !== true)
         throw fault("NATIVE_YOUTUBE_DISABLED", 403);
-      outputStreaming = !playground && body.stream === true;
+      outputStreaming = !playground && (route === "gemini" ? geminiStreamFormat !== null : body.stream === true);
     } catch (preError) {
       releaseGrant();
       throw preError;
@@ -650,16 +678,33 @@ export function createGateway({
     timer.unref();
     controllers.add(controller);
     const requestTimings = createRequestTimings();
-    const delivery = createResponseDelivery(res, { route, stream: outputStreaming, model: canonical.model,
-      thinkingLevel: canonical.thinking_level, reasoningEffort: canonical.reasoning_effort ?? canonical.reasoning?.effort,
-      ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => canonical[key] !== undefined),
-      includeUsage: body.stream_options?.include_usage === true, parallelToolCalls: canonical.parallel_tool_calls ?? true,
-      responseToolIdentities: canonical[RESPONSE_TOOL_IDENTITIES],
-      promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0, imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
-      deferEmptyStart: !playground && !accountTestId && !canonical.native_search && !canonical.native_youtube,
-      signal: controller.signal, writeTimeoutMs: Math.min(settings.timeoutMs, 30000),
-      keepaliveHeadersDelayMs: route === 'chat' ? keepaliveHeadersDelayMs : 0,
-      onFirstPublishedText: () => observeNative(requestTimings, 'markFirstPublishedText') });
+    const delivery = route === "gemini"
+      ? createGeminiResponseDelivery({
+          res,
+          model: canonical.model,
+          streamFormat: outputStreaming ? geminiStreamFormat : null,
+          promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0,
+          imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
+          ignoredParameters: geminiIgnoredParameters ?? [],
+          ignoredTokenParameters: geminiIgnoredTokenParameters ?? canonical.ignored_token_parameters ?? [],
+          requestedThinkingLevel: canonical.thinking_level,
+          thinkingLevel: canonical.thinking_level,
+          deferEmptyStart: !playground && !accountTestId && !canonical.native_search && !canonical.native_youtube,
+          signal: controller.signal,
+          writeTimeoutMs: Math.min(settings.timeoutMs, 30000),
+          keepaliveHeadersDelayMs: geminiStreamFormat === "sse" ? (settings.keepaliveHeadersDelayMs ?? keepaliveHeadersDelayMs) : 0,
+          onFirstPublishedText: () => observeNative(requestTimings, "markFirstPublishedText"),
+        })
+      : createResponseDelivery(res, { route, stream: outputStreaming, model: canonical.model,
+          thinkingLevel: canonical.thinking_level, reasoningEffort: canonical.reasoning_effort ?? canonical.reasoning?.effort,
+          ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => canonical[key] !== undefined),
+          includeUsage: body.stream_options?.include_usage === true, parallelToolCalls: canonical.parallel_tool_calls ?? true,
+          responseToolIdentities: canonical[RESPONSE_TOOL_IDENTITIES],
+          promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0, imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
+          deferEmptyStart: !playground && !accountTestId && !canonical.native_search && !canonical.native_youtube,
+          signal: controller.signal, writeTimeoutMs: Math.min(settings.timeoutMs, 30000),
+          keepaliveHeadersDelayMs: route === 'chat' ? keepaliveHeadersDelayMs : 0,
+          onFirstPublishedText: () => observeNative(requestTimings, 'markFirstPublishedText') });
     let resolveInFlight;
     const inFlightPromise = new Promise((r) => { resolveInFlight = r; });
     inFlightTasks.add(inFlightPromise);
@@ -1015,6 +1060,7 @@ export function createGateway({
         path: accountTestId ? "/admin/api/accounts/test" : playground
           ? "/admin/api/playground"
           : mcp ? "/mcp"
+          : route === "gemini" ? (geminiTemplatePath || "/v1beta/models/:generateContent")
           : `/v1/${route === "responses" ? "responses" : "chat/completions"}`,
         model: canonical.model ?? "gemini-neon",
         accountId,
@@ -1268,7 +1314,7 @@ export function createGateway({
     req,
     res,
     body,
-    { owner = "api", mcp = false, signal: outerSignal = null, normalized: preNormalized = null } = {},
+    { owner = "api", mcp = false, signal: outerSignal = null, normalized: preNormalized = null, httpPath = "/v1/images/generations" } = {},
   ) {
     if (closing) throw fault("SERVER_SHUTDOWN", 503);
     const settings = store.settings();
@@ -1284,7 +1330,7 @@ export function createGateway({
       owner,
       mcp,
       signal: outerSignal,
-      httpPath: "/v1/images/generations",
+      httpPath,
       mediaLabel: "image",
       model: normalized.model,
       routingModel: normalized.modelSpec.routingModel,
@@ -1299,6 +1345,7 @@ export function createGateway({
           refreshAccessToken: () =>
             awaitWithAbort(accounts.getValidAccessToken(acc, { forceRefresh: true }), signal),
           ...(uploadImages ? { uploadImages } : {}),
+          ...(downloadImages ? { downloadImages } : {}),
           openTurn,
           downloadImage: downloadGeneratedImage,
           onGenerationCommitted,
@@ -1431,6 +1478,11 @@ export function createGateway({
       "Content-Security-Policy",
       "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     );
+    let isGeminiRequest = false;
+    if (typeof req.url === "string") {
+      const rawPath = req.url.split("?", 1)[0];
+      isGeminiRequest = isGeminiPath(rawPath);
+    }
     try {
       if (!origin) throw fault("STARTING", 503);
       if (hasDuplicateHostHeader(req.rawHeaders))
@@ -1476,7 +1528,8 @@ export function createGateway({
           : [expected.origin],
       );
       const p = url.pathname;
-      const isApiRoute = p.startsWith("/v1/") || p === "/mcp";
+      isGeminiRequest = isGeminiPath(p);
+      const isApiRoute = p.startsWith("/v1/") || isGeminiRequest || p === "/mcp";
       const isProbeRoute =
         req.method === "GET" && (p === "/health" || p === "/ready");
       if (isProbeRoute) {
@@ -1803,6 +1856,357 @@ export function createGateway({
             owner: "admin-playground",
             route: "chat",
             playground: true,
+          });
+        }
+        throw fault("ENDPOINT_NOT_FOUND", 404);
+      }
+      if (isGeminiRequest) {
+        const owner = security.geminiApiOwner(req, url);
+        const parsed = parseGeminiRoute(req.method, p, url);
+        if (!parsed || parsed.action === "unsupported") {
+          if (
+            parsed?.methodNotAllowed &&
+            Array.isArray(parsed.allowedMethods) &&
+            parsed.allowedMethods.length
+          ) {
+            res.setHeader("Allow", parsed.allowedMethods.join(", "));
+            throw fault("METHOD_NOT_ALLOWED", 405);
+          }
+          throw fault("ENDPOINT_NOT_FOUND", 404);
+        }
+        if (parsed.action === "listModels") {
+          return json(
+            res,
+            listGeminiModels({
+              pageSize: parsed.pageSize,
+              pageToken: parsed.pageToken,
+            }),
+          );
+        }
+        if (parsed.action === "getModel") {
+          return json(res, getGeminiModel(parsed.model));
+        }
+        if (parsed.action === "countTokens") {
+          const settings = store.settings();
+          const body = await readJson(req, settings.maxBodyBytes, {
+            distinguishNonObject: true,
+            budget: bodyBudget,
+          });
+          if (req.aborted || res.destroyed) return;
+          assertPromptByteLimit(body);
+          const countResult = normalizeGeminiCountTokensRequest(body, {
+            modelParam: parsed.model,
+            maxImages: effectiveMaxImages(settings),
+          });
+          return json(res, countResult, 200, { "X-Gemini-Usage": "estimated" });
+        }
+        if (
+          parsed.action === "generateContent" ||
+          parsed.action === "streamGenerateContent"
+        ) {
+          const settings = store.settings();
+          const body = await readJson(req, settings.maxBodyBytes, {
+            distinguishNonObject: true,
+            budget: bodyBudget,
+          });
+          if (req.aborted || res.destroyed) return;
+          assertPromptByteLimit(body);
+
+          const isStreamingAction = parsed.action === "streamGenerateContent";
+          const maxImages = effectiveMaxImages(settings);
+          const maxImagePromptBytes = settings.maxPromptBytes > 0
+            ? Math.min(settings.maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
+            : MAX_IMAGE_GEN_PROMPT_BYTES;
+          const maxImageGenRefs = effectiveImageGenMaxRefs(settings);
+
+          const bodyScope = allowAutomaticRecovery
+            ? resumption.scopeBody(body)
+            : null;
+          const explicitIdentity = resolveSessionIdentity(req.headers, null);
+          const writeGeminiLeaderError = (output, error) => {
+            if (output.headersSent) {
+              output.incomplete = true;
+              output.end();
+              return;
+            }
+            output.discard();
+            const errStatus = geminiErrorStatus(error);
+            const errExtraHeaders =
+              errStatus === 413 ||
+              error?.generationCommitted === true ||
+              error?.terminalNoOutput === true
+                ? { "X-Should-Retry": "false" }
+                : Number.isInteger(error?.retryAfterSeconds) &&
+                    error.retryAfterSeconds > 0
+                  ? { "Retry-After": String(error.retryAfterSeconds) }
+                  : null;
+            json(output, geminiErrorPayload(error), errStatus, errExtraHeaders);
+          };
+          const runGeminiResumableLeader = (input, output, opts) => {
+            const releaseLeaderBody = bodyBudget.transfer();
+            return (async () => {
+              try {
+                await execute(input, output, body, opts);
+              } catch (error) {
+                writeGeminiLeaderError(output, error);
+              } finally {
+                releaseLeaderBody();
+              }
+            })();
+          };
+
+          // Fast-path follower check before busy gate / expensive schema & media normalization.
+          const fastModel = protocol.canonicalModel(parsed.model);
+          const fastResumptionRoute = `gemini:${fastModel}:${parsed.action}:${parsed.streamFormat || "unary"}`;
+          if (
+            allowAutomaticRecovery &&
+            resumption.size > 0 &&
+            explicitIdentity.sessionId !== undefined &&
+            resumption.has({
+              owner,
+              sessionId: explicitIdentity.sessionId,
+              route: fastResumptionRoute,
+              body,
+              bodyScope,
+            })
+          ) {
+            return await resumption.run(
+              {
+                req,
+                res,
+                owner,
+                sessionId: explicitIdentity.sessionId,
+                route: fastResumptionRoute,
+                body,
+                bodyScope,
+                streaming: isStreamingAction,
+              },
+              (input, output) => {
+                const releaseLeaderBody = bodyBudget.transfer();
+                return (async () => {
+                  try {
+                    const norm = normalizeGeminiGenerateRequest(body, {
+                      modelParam: parsed.model,
+                      maxImages,
+                      maxPromptBytes: maxImagePromptBytes,
+                      maxImageGenRefs,
+                    });
+                    if (norm.kind !== "chat") {
+                      throw fault("INVALID_REQUEST", 400);
+                    }
+                    await execute(input, output, body, {
+                      owner,
+                      route: "gemini",
+                      canonical: norm.canonical,
+                      identity: explicitIdentity,
+                      geminiStreamFormat: parsed.streamFormat,
+                      geminiTemplatePath: parsed.templatePath,
+                      geminiIgnoredParameters: norm.ignoredParameters,
+                      geminiIgnoredTokenParameters: norm.ignoredTokenParameters,
+                    });
+                  } catch (error) {
+                    writeGeminiLeaderError(output, error);
+                  } finally {
+                    releaseLeaderBody();
+                  }
+                })();
+              },
+            );
+          }
+
+          const rawBodyBytes = body.__promptBytes ?? 0;
+          if (
+            active >= settings.maxConcurrent &&
+            (!admission.enabled() || !admission.canAcceptMore(rawBodyBytes))
+          ) {
+            throw fault("GATEWAY_BUSY", 429);
+          }
+
+          const normalized = normalizeGeminiGenerateRequest(body, {
+            modelParam: parsed.model,
+            maxImages,
+            maxPromptBytes: maxImagePromptBytes,
+            maxImageGenRefs,
+          });
+          const hasCanonicalRemoteImage =
+            normalized.kind === "chat" &&
+            normalized.canonical.messages.some(
+              (message) =>
+                Array.isArray(message.content) &&
+                message.content.some(
+                  (part) =>
+                    part.type === "image_url" &&
+                    /^https?:/i.test(part.image_url?.url ?? ""),
+                ),
+            );
+          if (
+            settings.allowRemoteImages !== true &&
+            (normalized.hasRemoteImages || hasCanonicalRemoteImage)
+          ) {
+            throw fault("REMOTE_IMAGES_DISABLED", 403);
+          }
+          if (
+            normalized.kind === "chat" &&
+            normalized.canonical.native_youtube &&
+            settings.nativeYoutubeEnabled !== true
+          ) {
+            throw fault("NATIVE_YOUTUBE_DISABLED", 403);
+          }
+
+          if (normalized.kind === "image") {
+            const result = await executeImageGeneration(req, res, body, {
+              owner,
+              normalized: normalized.imageRequest,
+              httpPath: parsed.templatePath,
+            });
+            if (req.aborted || res.destroyed || res.writableEnded) return;
+            return writeGeminiImageResponse(res, {
+              model: normalized.model,
+              result,
+              includeText: normalized.includeText,
+              streamFormat: parsed.streamFormat,
+              promptChars: normalized.promptChars,
+              imageCount: normalized.imageCount,
+              ignoredParameters: normalized.ignoredParameters,
+              ignoredTokenParameters: normalized.ignoredTokenParameters,
+            });
+          }
+
+          const canonical = normalized.canonical;
+          const resumptionRoute = `gemini:${normalized.model}:${parsed.action}:${parsed.streamFormat || "unary"}`;
+          const identity =
+            explicitIdentity.sessionId !== undefined
+              ? explicitIdentity
+              : resolveSessionIdentity(req.headers, canonical);
+          const isResumable =
+            allowAutomaticRecovery && identity.sessionId !== undefined;
+          const canAttachFollower = isResumable
+            ? () =>
+                resumption.has({
+                  owner,
+                  sessionId: identity.sessionId,
+                  route: resumptionRoute,
+                  body,
+                  bodyScope,
+                })
+            : null;
+          const geminiExecOpts = {
+            owner,
+            route: "gemini",
+            canonical,
+            identity,
+            geminiStreamFormat: parsed.streamFormat,
+            geminiTemplatePath: parsed.templatePath,
+            geminiIgnoredParameters: normalized.ignoredParameters,
+            geminiIgnoredTokenParameters: normalized.ignoredTokenParameters,
+          };
+
+          if (canAttachFollower?.()) {
+            return await resumption.run(
+              {
+                req,
+                res,
+                owner,
+                sessionId: identity.sessionId,
+                route: resumptionRoute,
+                body,
+                bodyScope,
+                streaming: isStreamingAction,
+              },
+              (input, output) =>
+                runGeminiResumableLeader(input, output, geminiExecOpts),
+            );
+          }
+
+          const preContinuationPlan =
+            settings.prefixCacheEnabled === true
+              ? buildContinuationPlan(canonical, {
+                  allowNoStore: allowPrefixCacheNoStore,
+                })
+              : null;
+          let admissionGrant = null;
+          if (admission.enabled()) {
+            const baseHint = pool.selectionHintFor(
+              owner,
+              identity.sessionId,
+              canonical.model,
+            );
+            const cachedAccountId = preContinuationPlan?.canHit
+              ? continuationCache.peekAccountId(
+                  owner,
+                  identity.sessionId || "",
+                  preContinuationPlan.prefixHash,
+                )
+              : null;
+            const selectionHint =
+              cachedAccountId && !baseHint?.preferredAccountId
+                ? { ...baseHint, preferredAccountId: cachedAccountId }
+                : baseHint;
+            admissionGrant = await admission.acquire({
+              model: canonical.model,
+              selectionHint,
+              rawBytes: rawBodyBytes,
+              req,
+              res,
+              maxWaitMs: settings.timeoutMs,
+              canAttachFollower,
+            });
+            if (admissionGrant.attachedFollower || canAttachFollower?.()) {
+              admissionGrant.release();
+              return await resumption.run(
+                {
+                  req,
+                  res,
+                  owner,
+                  sessionId: identity.sessionId,
+                  route: resumptionRoute,
+                  body,
+                  bodyScope,
+                  streaming: isStreamingAction,
+                },
+                (input, output) =>
+                  runGeminiResumableLeader(input, output, {
+                    ...geminiExecOpts,
+                    continuationPlan: preContinuationPlan,
+                  }),
+              );
+            }
+          } else if (active >= settings.maxConcurrent) {
+            throw fault("GATEWAY_BUSY", 429);
+          }
+
+          if (isResumable) {
+            let adoptedByLeader = false;
+            try {
+              return await resumption.run(
+                {
+                  req,
+                  res,
+                  owner,
+                  sessionId: identity.sessionId,
+                  route: resumptionRoute,
+                  body,
+                  bodyScope,
+                  streaming: isStreamingAction,
+                },
+                (input, output) => {
+                  adoptedByLeader = true;
+                  admission.pump();
+                  return runGeminiResumableLeader(input, output, {
+                    ...geminiExecOpts,
+                    admissionGrant,
+                    continuationPlan: preContinuationPlan,
+                  });
+                },
+              );
+            } finally {
+              if (!adoptedByLeader) admissionGrant?.release();
+            }
+          }
+          return await execute(req, res, body, {
+            ...geminiExecOpts,
+            admissionGrant,
+            continuationPlan: preContinuationPlan,
           });
         }
         throw fault("ENDPOINT_NOT_FOUND", 404);
@@ -2516,19 +2920,30 @@ export function createGateway({
       throw fault("ENDPOINT_NOT_FOUND", 404);
     } catch (error) {
       if (res.destroyed || res.writableEnded) return;
-      const status =
-        Number.isInteger(error.status) &&
-        error.status >= 400 &&
-        error.status <= 599
+      const status = isGeminiRequest
+        ? geminiErrorStatus(error)
+        : Number.isInteger(error.status) &&
+            error.status >= 400 &&
+            error.status <= 599
           ? error.status
           : 500;
-      const extraHeaders = status === 413 || error?.generationCommitted === true
-        ? { "X-Should-Retry": "false" }
-        : (Number.isInteger(error?.retryAfterSeconds) && error.retryAfterSeconds > 0
-          ? { "Retry-After": String(error.retryAfterSeconds) }
-          : null);
-      if (!res.headersSent) json(res, errorPayload(error), status, extraHeaders);
-      else res.end();
+      const extraHeaders =
+        status === 413 ||
+        error?.generationCommitted === true ||
+        error?.terminalNoOutput === true
+          ? { "X-Should-Retry": "false" }
+          : Number.isInteger(error?.retryAfterSeconds) &&
+              error.retryAfterSeconds > 0
+            ? { "Retry-After": String(error.retryAfterSeconds) }
+            : null;
+      if (!res.headersSent) {
+        json(
+          res,
+          isGeminiRequest ? geminiErrorPayload(error) : errorPayload(error),
+          status,
+          extraHeaders,
+        );
+      } else res.end();
     } finally {
       bodyBudget.release();
     }

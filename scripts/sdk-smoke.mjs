@@ -43,6 +43,12 @@ const f = await fixture({
     toolBlock,
     "Synthetic response final",
     toolBlock,
+    "Synthetic Gemini text",
+    "Synthetic Gemini streamed text",
+    toolBlock,
+    "Synthetic Gemini after tool",
+    '{"ok":true}',
+    "Synthetic Gemini v1 text",
   ],
 });
 try {
