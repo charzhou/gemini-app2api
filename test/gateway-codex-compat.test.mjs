@@ -208,6 +208,9 @@ test("Responses accepts Codex/OpenAI stream_options and rejects invalid stream_o
   assert.equal(normalizeResponsesRequest({ input: "hi", stream_options: {} }).userPrompt, "hi");
   assert.equal(normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_obfuscation: false } }).body.stream, true);
   assert.equal(normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_usage: true, include_obfuscation: true, reasoning_summary_delivery: "concurrent" } }).body.stream, true);
+  assert.equal(normalizeResponsesRequest({ input: [{ type: "message", role: "user", content: "hi", internal_chat_message_metadata_passthrough: { source: "tui" } }] }).userPrompt, "hi");
+  assert.equal(normalizeResponsesRequest({ input: [{ type: "message", role: "user", content: "hi", internal_chat_message_metadata_passthrough: "opaque-token" }] }).userPrompt, "hi");
+  assert.throws(() => normalizeResponsesRequest({ input: [{ type: "message", role: "user", content: "hi", internal_chat_message_metadata_passthrough: 123 }] }), { code: "INVALID_INPUT_ITEM" });
   assert.throws(() => normalizeResponsesRequest({ input: "hi", stream_options: "bad" }), { code: "INVALID_STREAM_OPTIONS" });
   assert.throws(() => normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_obfuscation: "no" } }), { code: "INVALID_STREAM_OPTIONS" });
   assert.throws(() => normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { reasoning_summary_delivery: 123 } }), { code: "INVALID_STREAM_OPTIONS" });

@@ -642,9 +642,19 @@ function validateReplayItemMeta(item, { allowCaller = false, allowAsync = false 
   if (allowAsync && item.async !== undefined && item.async !== null && item.async !== false) {
     fail('UNSUPPORTED_PARAMETER', 400, 'input.async');
   }
+  if (item.internal_chat_message_metadata_passthrough !== undefined && item.internal_chat_message_metadata_passthrough !== null) {
+    const passthrough = item.internal_chat_message_metadata_passthrough;
+    if (typeof passthrough === 'string') {
+      if (Buffer.byteLength(passthrough, 'utf8') > 8192) fail('INVALID_INPUT_ITEM', 400, 'input.internal_chat_message_metadata_passthrough');
+    } else if (plainObject(passthrough)) {
+      if (Buffer.byteLength(JSON.stringify(passthrough), 'utf8') > 8192) fail('INVALID_INPUT_ITEM', 400, 'input.internal_chat_message_metadata_passthrough');
+    } else {
+      fail('INVALID_INPUT_ITEM', 400, 'input.internal_chat_message_metadata_passthrough');
+    }
+  }
 }
 function validateReasoningItem(item) {
-  keys(item, ['type', 'id', 'status', 'summary', 'content', 'encrypted_content'], 'input');
+  keys(item, ['type', 'id', 'status', 'summary', 'content', 'encrypted_content', 'internal_chat_message_metadata_passthrough'], 'input');
   validateReplayItemMeta(item);
   if (item.summary !== undefined && item.summary !== null) {
     if (!Array.isArray(item.summary) || item.summary.length > MAX_REASONING_PARTS) fail('INVALID_REASONING_ITEM', 400, 'input.summary');
@@ -741,7 +751,7 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
       hasNormalizedInput = true;
       let call;
       if (item.type === 'function_call') {
-        keys(item, ['type', 'id', 'status', 'call_id', 'namespace', 'name', 'arguments', 'parsed_arguments', 'caller', 'async'], 'input');
+        keys(item, ['type', 'id', 'status', 'call_id', 'namespace', 'name', 'arguments', 'parsed_arguments', 'caller', 'async', 'internal_chat_message_metadata_passthrough'], 'input');
         if (item.parsed_arguments !== undefined && item.parsed_arguments !== null) fail('UNSUPPORTED_PARAMETER', 400, 'input.parsed_arguments');
         validateReplayItemMeta(item, { allowCaller: true, allowAsync: true });
         const callId = id(item.call_id);
@@ -751,7 +761,7 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
         openCalls.set(callId, { kind: 'function_call', name: item.name, namespace: item.namespace ?? null });
         call = { id: callId, type: 'function', function: { name: resolvedName, arguments: item.arguments } };
       } else {
-        keys(item, ['type', 'id', 'status', 'call_id', 'namespace', 'name', 'input', 'caller', 'async'], 'input');
+        keys(item, ['type', 'id', 'status', 'call_id', 'namespace', 'name', 'input', 'caller', 'async', 'internal_chat_message_metadata_passthrough'], 'input');
         validateReplayItemMeta(item, { allowCaller: true, allowAsync: true });
         const callId = id(item.call_id);
         if (seenCalls.has(callId)) fail('INVALID_TOOL_CALL');
@@ -773,8 +783,8 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
       keys(
         item,
         isFunctionOutput
-          ? ['type', 'id', 'status', 'call_id', 'output', 'caller', 'name', 'namespace']
-          : ['type', 'id', 'status', 'call_id', 'output', 'caller'],
+          ? ['type', 'id', 'status', 'call_id', 'output', 'caller', 'name', 'namespace', 'internal_chat_message_metadata_passthrough']
+          : ['type', 'id', 'status', 'call_id', 'output', 'caller', 'internal_chat_message_metadata_passthrough'],
         'input',
       );
       validateReplayItemMeta(item, { allowCaller: true });
@@ -817,7 +827,7 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
     } else if (item.type === undefined || item.type === 'message') {
       flushToolImages();
       hasNormalizedInput = true;
-      keys(item, ['type', 'id', 'status', 'role', 'content', 'phase'], 'input');
+      keys(item, ['type', 'id', 'status', 'role', 'content', 'phase', 'internal_chat_message_metadata_passthrough'], 'input');
       validateReplayItemMeta(item);
       if (item.phase !== undefined && item.phase !== null) {
         if (item.role !== 'assistant' || !['commentary', 'final_answer'].includes(item.phase)) {
