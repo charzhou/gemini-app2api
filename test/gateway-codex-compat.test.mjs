@@ -207,9 +207,10 @@ test("Responses accepts Codex/OpenAI stream_options and rejects invalid stream_o
   assert.equal(normalizeResponsesRequest({ input: "hi", stream_options: null }).userPrompt, "hi");
   assert.equal(normalizeResponsesRequest({ input: "hi", stream_options: {} }).userPrompt, "hi");
   assert.equal(normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_obfuscation: false } }).body.stream, true);
-  assert.equal(normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_usage: true, include_obfuscation: true } }).body.stream, true);
+  assert.equal(normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_usage: true, include_obfuscation: true, reasoning_summary_delivery: "concurrent" } }).body.stream, true);
   assert.throws(() => normalizeResponsesRequest({ input: "hi", stream_options: "bad" }), { code: "INVALID_STREAM_OPTIONS" });
   assert.throws(() => normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_obfuscation: "no" } }), { code: "INVALID_STREAM_OPTIONS" });
+  assert.throws(() => normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { reasoning_summary_delivery: 123 } }), { code: "INVALID_STREAM_OPTIONS" });
   assert.throws(() => normalizeResponsesRequest({ input: "hi", stream_options: { include_usage: true } }), { code: "INVALID_STREAM_OPTIONS" });
   assert.throws(() => normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { extra: true } }), { code: "UNSUPPORTED_PARAMETER", param: "stream_options.extra" });
 
@@ -222,7 +223,7 @@ test("Responses accepts Codex/OpenAI stream_options and rejects invalid stream_o
       model: "gemini-neon",
       input: "hi",
       stream: true,
-      stream_options: { include_obfuscation: false, include_usage: true },
+      stream_options: { include_obfuscation: false, include_usage: true, reasoning_summary_delivery: "concurrent" },
     }),
   });
   assert.equal(res.status, 200);

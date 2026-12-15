@@ -677,12 +677,18 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
   const resolved = settings(payload, { allowAutoModel });
   if (payload.stream_options !== undefined && payload.stream_options !== null) {
     if (!plainObject(payload.stream_options)) fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
-    keys(payload.stream_options, ['include_obfuscation', 'include_usage'], 'stream_options');
+    keys(payload.stream_options, ['include_obfuscation', 'include_usage', 'reasoning_summary_delivery'], 'stream_options');
     if (payload.stream_options.include_obfuscation !== undefined && typeof payload.stream_options.include_obfuscation !== 'boolean') {
       fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
     }
     if (payload.stream_options.include_usage !== undefined) {
       if (!resolved.stream || typeof payload.stream_options.include_usage !== 'boolean') fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
+    }
+    if (payload.stream_options.reasoning_summary_delivery !== undefined && payload.stream_options.reasoning_summary_delivery !== null) {
+      const delivery = payload.stream_options.reasoning_summary_delivery;
+      if (typeof delivery !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(delivery)) {
+        fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
+      }
     }
   }
   const response_format = normalizeResponsesText(payload.text);

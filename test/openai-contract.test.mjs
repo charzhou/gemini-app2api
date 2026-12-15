@@ -110,9 +110,10 @@ test('Responses rejects unsupported keys/types/legacy shapes rather than droppin
   assert.equal(normalizeResponsesRequest({ input: 'hi', stream_options: null }).userPrompt, 'hi');
   assert.equal(normalizeResponsesRequest({ input: 'hi', stream_options: {} }).userPrompt, 'hi');
   assert.equal(normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { include_obfuscation: false } }).body.stream, true);
-  assert.equal(normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { include_usage: true, include_obfuscation: true } }).body.stream, true);
+  assert.equal(normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { include_usage: true, include_obfuscation: true, reasoning_summary_delivery: 'concurrent' } }).body.stream, true);
   invalid(() => normalizeResponsesRequest({ input: 'hi', stream_options: 'secret' }), 'INVALID_STREAM_OPTIONS', 'stream_options');
   invalid(() => normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { include_obfuscation: 'no' } }), 'INVALID_STREAM_OPTIONS', 'stream_options');
+  invalid(() => normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { reasoning_summary_delivery: 123 } }), 'INVALID_STREAM_OPTIONS', 'stream_options');
   invalid(() => normalizeResponsesRequest({ input: 'hi', stream_options: { include_usage: true } }), 'INVALID_STREAM_OPTIONS', 'stream_options');
   invalid(() => normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { extra: true } }), 'UNSUPPORTED_PARAMETER', 'stream_options.extra');
   invalid(() => normalizeResponsesRequest({ input: 'hi', truncation: 'secret' }), 'UNSUPPORTED_PARAMETER', 'truncation');
