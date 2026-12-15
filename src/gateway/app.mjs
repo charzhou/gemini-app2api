@@ -376,6 +376,7 @@ export function createGateway({
   allowQuotaFailover = false,
   allowEmptyResponseFailover = false,
   allowAutomaticRecovery = false,
+  allowPrefixCacheNoStore = false,
   routingAccountIds = null,
   probeHosts = null,
   secureCookies = false,
@@ -704,7 +705,7 @@ export function createGateway({
       const requestGuard = continuationCache.captureGuard(owner, null);
       const cachePartition = sid || "";
       const continuationPlan = prefixCacheActive
-        ? (preContinuationPlan ?? buildContinuationPlan(canonical))
+        ? (preContinuationPlan ?? buildContinuationPlan(canonical, { allowNoStore: allowPrefixCacheNoStore }))
         : null;
       let prefixCacheHeader = null;
       let winningUsedDelta = false;
@@ -1904,7 +1905,7 @@ export function createGateway({
               runResumableLeader(input, output, { owner, route, canonical, identity }));
           }
           const preContinuationPlan = settings.prefixCacheEnabled === true
-            ? buildContinuationPlan(canonical)
+            ? buildContinuationPlan(canonical, { allowNoStore: allowPrefixCacheNoStore })
             : null;
           let admissionGrant = null;
           if (admission.enabled()) {

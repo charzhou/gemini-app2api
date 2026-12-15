@@ -928,3 +928,67 @@ test("prefix cache hits across tool-call replay when client strips underscores f
   });
   assert.equal(aliasCollisionPlan.eligible, false);
 });
+
+test("allowPrefixCacheNoStore enables in-memory prefix cache for store:false Responses turns (Codex CLI)", async (t) => {
+  const f = await fixture({ accountCount: 1, allowPrefixCacheNoStore: true });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  let turn = 0;
+  const seenTurns = [];
+  f.app.provider.openTurn = (_token, opts) => {
+    turn++;
+    const n = turn;
+    seenTurns.push({
+      continued: Boolean(opts.continuation),
+      text: opts.messages.map((m) => m.content).join("\n"),
+    });
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "frame", bytes: contFrame("c_codex_nostore", `t_${n}`) };
+          yield { type: "frame", bytes: responseFrame(n === 1 ? "FIRST_ANSWER" : "SECOND_ANSWER", { convId: "c_codex_nostore" }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  const postResponses = (payload) =>
+    fetch(f.base + "/v1/responses", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + f.key.key, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+  const longPrefix = "Shared context " + "x".repeat(400);
+  const r1 = await postResponses({
+    model: "gemini-neon",
+    store: false,
+    prompt_cache_key: "codex-thread-1",
+    input: [{ type: "message", role: "user", content: longPrefix }],
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  await r1.json();
+
+  const r2 = await postResponses({
+    model: "gemini-neon",
+    store: false,
+    prompt_cache_key: "codex-thread-1",
+    input: [
+      { type: "message", role: "user", content: longPrefix },
+      { type: "message", role: "assistant", content: "FIRST_ANSWER" },
+      { type: "message", role: "user", content: "Follow up question" },
+    ],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  const j2 = await r2.json();
+  assert.equal(j2.output[0].content[0].text, "SECOND_ANSWER");
+  assert.ok((j2.usage?.input_tokens_details?.cached_tokens ?? 0) > 0);
+  assert.deepEqual(seenTurns.map((x) => x.continued), [false, true]);
+  assert.equal(seenTurns[1].text.includes("xxxx"), false);
+  assert.ok(seenTurns[1].text.includes("Follow up question"));
+});

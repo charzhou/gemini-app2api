@@ -118,6 +118,14 @@ try {
   if (emptyFailover !== undefined && !["0", "1"].includes(emptyFailover)) throw fault("INVALID_EMPTY_RESPONSE_FAILOVER");
   const automaticRecovery = process.env.GATEWAY_AUTOMATIC_RECOVERY;
   if (automaticRecovery !== undefined && !['0', '1'].includes(automaticRecovery)) throw fault('INVALID_AUTOMATIC_RECOVERY');
+  const prefixCacheAllowNoStore = process.env.GATEWAY_PREFIX_CACHE_ALLOW_NO_STORE;
+  if (
+    prefixCacheAllowNoStore !== undefined &&
+    prefixCacheAllowNoStore !== "" &&
+    !["0", "1"].includes(prefixCacheAllowNoStore)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_ALLOW_NO_STORE");
+  }
   store.ensureInitialized();
   app = createGateway({
     store,
@@ -127,6 +135,7 @@ try {
     allowQuotaFailover: quotaFailover === "1",
     allowEmptyResponseFailover: emptyFailover === "1",
     allowAutomaticRecovery: automaticRecovery === '1',
+    allowPrefixCacheNoStore: prefixCacheAllowNoStore === "1",
     routingAccountIds,
     probeHosts,
     callbackPort,
