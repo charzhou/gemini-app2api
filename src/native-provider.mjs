@@ -366,9 +366,17 @@ export class NativeDirectProvider {
     let firstVerifiedTextMarked = false;
     const outputShape = { nativeShareableTextBytes: 0, nativeThoughtsPresent: false, nativeThoughtBytes: 0, nativeStructuredOutputPresent: false, nativeRefusalPresent: false };
     const incremental = context.incrementalOutput === true && !body.response_format;
+    const ignoredTokenParameters = [
+      ...new Set([
+        ...['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined),
+        ...(Array.isArray(body.ignored_token_parameters)
+          ? body.ignored_token_parameters.filter(key => typeof key === 'string' && key.length > 0)
+          : []),
+      ]),
+    ];
     const identity = { id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now() / 1000), model: body.model,
       [RESPONSE_TOOL_IDENTITIES]: body[RESPONSE_TOOL_IDENTITIES],
-      requestedThinkingLevel: body.thinking_level, ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined),
+      requestedThinkingLevel: body.thinking_level, ignoredTokenParameters,
       ...((body.reasoning_effort ?? body.reasoning?.effort) === undefined ? {} : { requestedReasoningEffort: body.reasoning_effort ?? body.reasoning?.effort }) };
     const makeSplitter = () => createToolCallSplitter({ policy, stripGroundingSpans: !body.response_format });
     let liveSplitter = incremental ? makeSplitter() : null, liveItems = [], liveContent = '', livePreCallContent = '', liveCalls = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0, liveToolError = null, liveToolErrorTailStart = 0, liveToolErrorDeadline = null, validatedIdleOutput = null, readExit = 'none', sinkFailed = false;
@@ -1034,7 +1042,7 @@ export class NativeDirectProvider {
       };
       const effort = body.reasoning_effort ?? body.reasoning?.effort;
       if (effort !== undefined) result.requestedReasoningEffort = effort;
-      result.ignoredTokenParameters = ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined);
+      result.ignoredTokenParameters = [...ignoredTokenParameters];
       if (quotaObservation) result.quotaObservation = { ...quotaObservation, observedModel: body.model };
       if (snapshotId !== null) { result.revisionCount = revisionCount; result.textSnapshotPolicy = 'same-id-whole-text-replacement'; }
       result.nativeEvidence = safeNativeEvidence({ phase: 'validate', upstreamHttpStatus: httpStatus, grpcStatus: grpc,

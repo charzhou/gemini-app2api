@@ -245,3 +245,95 @@ export function extractNativeSearchSources(report) {
 
   return sources;
 }
+
+/** Map safe, final-frame native_search citations and webSources to Gemini groundingMetadata with UTF-8 byte offsets. */
+export function mapNativeSearchGroundingMetadata(answerText, report) {
+  const text = typeof answerText === 'string' ? answerText : '';
+  const answerBuf = Buffer.from(text, 'utf8');
+  const { citations, webSources, sourceTitles } = filterReportMetadata(report);
+  const spanMapper = citations.length ? buildRawSpanMapper(text, report) : null;
+
+  const groundingChunks = [];
+  const chunkIndexByKey = new Map();
+  const supportEntries = new Map();
+
+  const ensureChunk = (url, title) => {
+    const canonicalUrl = canonicalWebUrlKey(url);
+    const existing = chunkIndexByKey.get(canonicalUrl);
+    if (existing !== undefined) return existing;
+    if (groundingChunks.length >= CITATION_LIMITS.MAX_ANNOTATIONS) return -1;
+    const index = groundingChunks.length;
+    chunkIndexByKey.set(canonicalUrl, index);
+    groundingChunks.push({ web: { uri: url, title } });
+    return index;
+  };
+
+  const addSupport = (startUtf16, endUtf16, chunkIndex) => {
+    if (startUtf16 < 0 || endUtf16 <= startUtf16 || endUtf16 > text.length) return;
+    const startByte = Buffer.byteLength(text.slice(0, startUtf16), 'utf8');
+    const endByte = Buffer.byteLength(text.slice(0, endUtf16), 'utf8');
+    if (endByte <= startByte) return;
+    const segKey = `${startByte}\0${endByte}`;
+    let entry = supportEntries.get(segKey);
+    if (!entry) {
+      if (supportEntries.size >= CITATION_LIMITS.MAX_ANNOTATIONS) return;
+      entry = {
+        segment: {
+          partIndex: 0,
+          startIndex: startByte,
+          endIndex: endByte,
+          text: text.slice(startUtf16, endUtf16),
+        },
+        indices: new Set(),
+      };
+      supportEntries.set(segKey, entry);
+    }
+    entry.indices.add(chunkIndex);
+  };
+
+  for (const citation of citations) {
+    const url = citation.link;
+    const title = resolveTitle(url, {
+      sourceTitles,
+      directTitle: citation.title,
+      untrustedHtmlTitle: citation.untrustedHtmlTitle,
+    });
+    const chunkIndex = ensureChunk(url, title);
+    if (chunkIndex < 0) continue;
+    const [startUtf16, endUtf16] = resolveSpan(text, answerBuf, citation, url, spanMapper);
+    if (endUtf16 > startUtf16) {
+      addSupport(startUtf16, endUtf16, chunkIndex);
+    }
+  }
+
+  for (const src of webSources) {
+    if (groundingChunks.length >= CITATION_LIMITS.MAX_ANNOTATIONS) break;
+    const url = src.url;
+    if (chunkIndexByKey.has(canonicalWebUrlKey(url))) continue;
+    const title = resolveTitle(url, {
+      sourceTitles,
+      directTitle: src.sourceTitle || src.title || src.attributionTitle,
+    });
+    const chunkIndex = ensureChunk(url, title);
+    if (chunkIndex < 0) continue;
+    const [startUtf16, endUtf16] = resolveSpan(text, answerBuf, null, url);
+    if (endUtf16 > startUtf16) {
+      addSupport(startUtf16, endUtf16, chunkIndex);
+    }
+  }
+
+  if (groundingChunks.length === 0) return undefined;
+
+  const groundingSupports = [];
+  for (const entry of supportEntries.values()) {
+    groundingSupports.push({
+      segment: entry.segment,
+      groundingChunkIndices: [...entry.indices].sort((a, b) => a - b),
+    });
+  }
+
+  return {
+    groundingChunks,
+    ...(groundingSupports.length ? { groundingSupports } : {}),
+  };
+}

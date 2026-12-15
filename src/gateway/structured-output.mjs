@@ -102,6 +102,13 @@ export function buildStructuredOutputInstruction(responseFormat) {
       'Do not include surrounding prose, explanations, or markdown code fences.',
     ].join('\n');
   }
+  if (responseFormat.type === 'json_value') {
+    return [
+      '# Output Format Constraint (response_format: json_value)',
+      'When providing your final assistant answer (not emitting a tool_call fence), output ONLY a single valid UTF-8 JSON value (object, array, string, number, boolean, or null).',
+      'Do not include surrounding prose, explanations, or markdown code fences.',
+    ].join('\n');
+  }
   if (responseFormat.type === 'json_schema') {
     const spec = responseFormat.json_schema;
     return [
@@ -143,6 +150,9 @@ export function validateStructuredOutputText(content, responseFormat) {
   }
   if (responseFormat.type === 'json_object') {
     if (!plainObject(parsed)) throw protocolError('STRUCTURED_OUTPUT_SCHEMA_MISMATCH', 502);
+    return candidate;
+  }
+  if (responseFormat.type === 'json_value') {
     return candidate;
   }
   if (responseFormat.type === 'json_schema') {

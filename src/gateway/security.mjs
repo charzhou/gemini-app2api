@@ -96,4 +96,70 @@ export class Security {
     if (!owner) throw fault("INVALID_API_KEY", 401);
     return owner.id;
   }
+  geminiApiOwner(req, url) {
+    const headers = req?.headers ?? {};
+    const rawHeaders = Array.isArray(req?.rawHeaders) ? req.rawHeaders : null;
+    const rawHeaderValues = (name) => {
+      if (!rawHeaders) return null;
+      const values = [];
+      for (let i = 0; i < rawHeaders.length; i += 2) {
+        if (typeof rawHeaders[i] === "string" && rawHeaders[i].toLowerCase() === name) {
+          values.push(rawHeaders[i + 1]);
+        }
+      }
+      return values.length ? values : null;
+    };
+    const candidates = [];
+
+    const rawGoog = rawHeaderValues("x-goog-api-key");
+    const googValues = rawGoog ?? (
+      headers["x-goog-api-key"] !== undefined
+        ? (Array.isArray(headers["x-goog-api-key"]) ? headers["x-goog-api-key"] : [headers["x-goog-api-key"]])
+        : null
+    );
+    if (googValues !== null) {
+      if (googValues.length === 0) throw fault("INVALID_API_KEY", 401);
+      for (const value of googValues) {
+        if (typeof value !== "string") throw fault("INVALID_API_KEY", 401);
+        const trimmed = value.trim();
+        if (!trimmed) throw fault("INVALID_API_KEY", 401);
+        candidates.push(trimmed);
+      }
+    }
+
+    const rawAuth = rawHeaderValues("authorization");
+    const authValues = rawAuth ?? (
+      headers.authorization !== undefined
+        ? (Array.isArray(headers.authorization) ? headers.authorization : [headers.authorization])
+        : null
+    );
+    if (authValues !== null) {
+      if (authValues.length === 0) throw fault("INVALID_API_KEY", 401);
+      for (const value of authValues) {
+        if (typeof value !== "string" || !value.startsWith("Bearer ")) {
+          throw fault("INVALID_API_KEY", 401);
+        }
+        const token = value.slice(7);
+        if (!token.trim()) throw fault("INVALID_API_KEY", 401);
+        candidates.push(token);
+      }
+    }
+
+    const queryKeys = url?.searchParams?.getAll ? url.searchParams.getAll("key") : [];
+    if (queryKeys.length > 1) throw fault("DUPLICATE_API_KEY", 400);
+    if (queryKeys.length === 1) {
+      const trimmed = queryKeys[0].trim();
+      if (!trimmed) throw fault("INVALID_API_KEY", 401);
+      candidates.push(trimmed);
+    }
+
+    if (candidates.length === 0) throw fault("INVALID_API_KEY", 401);
+    const key = candidates[0];
+    for (let i = 1; i < candidates.length; i++) {
+      if (!equal(key, candidates[i])) throw fault("CONFLICTING_API_KEY", 401);
+    }
+    const owner = this.store.authenticate(key);
+    if (!owner) throw fault("INVALID_API_KEY", 401);
+    return owner.id;
+  }
 }

@@ -17,6 +17,7 @@ import {
   INTERNAL_RAW_ANSWER,
   mapNativeSearchAnnotations,
   extractNativeSearchSources,
+  mapNativeSearchGroundingMetadata,
 } from "./native-search-citations.mjs";
 import { deleteNativeConversation, isValidConversationId } from "./native-conversation-cleanup.mjs";
 
@@ -570,13 +571,16 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     throw error;
   }
   if (report.otherToolStatusCount) throw protocolError("UNSUPPORTED_NATIVE_TOOL_REPORT", 502);
+  const allowUnobservedSearch = !isYoutube && body.allow_unobserved_native_search === true;
   if (isYoutube) {
     if (!report.youtubeToolReported) throw protocolError("NATIVE_YOUTUBE_NOT_OBSERVED", 502);
-  } else if (!report.googleToolReported) {
+  } else if (!report.googleToolReported && !allowUnobservedSearch) {
     throw protocolError("NATIVE_SEARCH_NOT_OBSERVED", 502);
   }
-  const annotations = isYoutube ? [] : mapNativeSearchAnnotations(report.answer, report);
-  const sources = isYoutube ? [] : extractNativeSearchSources(report);
+  const googleObserved = !isYoutube && report.googleToolReported === true;
+  const annotations = googleObserved ? mapNativeSearchAnnotations(report.answer, report) : [];
+  const sources = googleObserved ? extractNativeSearchSources(report) : [];
+  const groundingMetadata = googleObserved ? mapNativeSearchGroundingMetadata(report.answer, report) : undefined;
   const result = {
     id: "chatcmpl-" + crypto.randomBytes(16).toString("hex"),
     created: Math.floor(Date.now() / 1000),
@@ -586,6 +590,7 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     content: report.answer,
     calls: [],
     ...(annotations.length ? { annotations } : {}),
+    ...(groundingMetadata ? { groundingMetadata } : {}),
     thinkingLevel: report.thinkingLevel,
     requestedThinkingLevel: body.thinking_level,
     continued: false,
@@ -601,25 +606,35 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
             conversationCleanedUp: report.conversationCleanedUp ?? null,
           },
         }
-      : {
-          nativeSearch: {
-            provider: "gemini",
-            evidence: "upstream_final_tool_invocation",
-            googleToolReported: true,
-            googleToolStatusCount: report.googleToolStatusCount,
-            googleFinalInvocationCount: report.googleFinalInvocationCount,
-            revisionCount: report.revisionCount,
-            structuredCitationCount: report.citationCount,
-            structuredSourceCount: report.webSourceCount,
-            mappedAnnotationCount: annotations.length,
-            sources,
-            sourceFormat: annotations.length ? "url_citation_annotations" : "answer_text; no_public_web_annotations",
-          },
-        }),
+      : googleObserved
+        ? {
+            nativeSearch: {
+              provider: "gemini",
+              evidence: "upstream_final_tool_invocation",
+              googleToolReported: true,
+              googleToolStatusCount: report.googleToolStatusCount,
+              googleFinalInvocationCount: report.googleFinalInvocationCount,
+              revisionCount: report.revisionCount,
+              structuredCitationCount: report.citationCount,
+              structuredSourceCount: report.webSourceCount,
+              mappedAnnotationCount: annotations.length,
+              sources,
+              sourceFormat: annotations.length ? "url_citation_annotations" : "answer_text; no_public_web_annotations",
+            },
+          }
+        : {}),
   };
   const effort = body.reasoning_effort ?? body.reasoning?.effort;
   if (effort !== undefined) result.requestedReasoningEffort = effort;
-  result.ignoredTokenParameters = ["max_tokens", "max_completion_tokens"].filter((key) => body[key] !== undefined);
+  const extraIgnored = Array.isArray(body.ignored_token_parameters)
+    ? body.ignored_token_parameters.filter((item) => typeof item === "string" && item.length > 0)
+    : [];
+  result.ignoredTokenParameters = [
+    ...new Set([
+      ...["max_tokens", "max_completion_tokens"].filter((key) => body[key] !== undefined),
+      ...extraIgnored,
+    ]),
+  ];
   if (report.quotaObservation) result.quotaObservation = report.quotaObservation;
   await onDelta({ content: result.content, response: result });
   return result;

@@ -750,11 +750,15 @@ export async function generateNativeImageAsset(
     );
   }
 
+  const cleanedText = sanitizeUpstreamMessage(
+    latestText.replace(IMAGE_PLACEHOLDER_RE, '').trim(),
+  );
   return {
     created: Math.floor(now() / 1000),
     model: normalizedRequest.model,
     attribution: attribution || (modelDisplayName ? `Used ${modelDisplayName} model` : null),
     modelDisplayName: modelDisplayName || null,
+    text: cleanedText || null,
     assets: latestImages,
     exitReason: turnResult.exitReason,
     wireEnded: turnResult.wireEnded,
@@ -879,6 +883,7 @@ export async function runNativeImageGeneration(
       model: generated.model,
       attribution: generated.attribution,
       modelDisplayName: generated.modelDisplayName,
+      text: generated.text ?? null,
       images: [
         {
           data: downloaded.data,

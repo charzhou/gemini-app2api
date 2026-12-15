@@ -119,11 +119,12 @@ export class RequestResumption {
   snapshot() { return { pending: [...this.#entries.values()].filter(e => !e.settled).length,
     retained: this.#entries.size, retainedBytes: this.#bytes, resumed: this.#resumed, detached: this.#detached }; }
   close() { for (const [key, entry] of this.#entries) this.#drop(key, entry); }
-  async run({ req, res, owner, sessionId, route, body, bodyScope }, execute) {
+  async run({ req, res, owner, sessionId, route, body, bodyScope, streaming }, execute) {
     if (req.aborted || res.destroyed) return;
     const rec = bodyScope && typeof bodyScope === 'object' ? this.#bodyScopes.get(bodyScope) : undefined;
     const scope = rec && Object.is(rec.body, body) ? bodyScope : this.scopeBody(body);
-    const key = this.#key(owner, sessionId, route, body, scope), streaming = body.stream === true;
+    const key = this.#key(owner, sessionId, route, body, scope);
+    const isStreaming = typeof streaming === 'boolean' ? streaming : body?.stream === true;
     let entry = this.#entries.get(key), resumed = !!entry;
     if (!entry) {
       if (this.#entries.size >= this.maxEntries) throw fault('RESUMABLE_REQUEST_CAPACITY', 503);
@@ -172,9 +173,9 @@ export class RequestResumption {
     };
     req.once('aborted', disconnect); res.once('close', disconnect); res.once('finish', finish);
     try {
-      if (streaming) detachOutput = entry.response.attach(res, resumed);
+      if (isStreaming) detachOutput = entry.response.attach(res, resumed);
       const result = await Promise.race([entry.promise, lost]);
-      if (!result || res.destroyed || streaming) return;
+      if (!result || res.destroyed || isStreaming) return;
       res.setHeader('X-Gemini-Request-Resumed', String(resumed));
       res.writeHead(result.status, result.headers); res.end(result.body);
     } finally {

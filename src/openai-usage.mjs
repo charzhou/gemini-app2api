@@ -71,3 +71,38 @@ export function toResponsesUsage(usage) {
     ...(usage.output_tokens_details != null ? { output_tokens_details: usage.output_tokens_details } : {}),
   };
 }
+
+export function toGeminiUsageMetadata(usage) {
+  if (usage == null) return null;
+  const cachedTokens =
+    usage.cached_tokens ??
+    usage.prompt_tokens_details?.cached_tokens ??
+    usage.input_tokens_details?.cached_tokens ??
+    0;
+  return {
+    promptTokenCount: usage.prompt_tokens,
+    candidatesTokenCount: usage.completion_tokens,
+    totalTokenCount: usage.total_tokens,
+    ...(Number.isFinite(cachedTokens) && cachedTokens > 0
+      ? { cachedContentTokenCount: cachedTokens }
+      : {}),
+  };
+}
+
+export function toGeminiCountTokensResponse(usage, { imageCount = 0 } = {}) {
+  const promptTokenCount =
+    Number.isFinite(usage?.prompt_tokens) && usage.prompt_tokens > 0
+      ? usage.prompt_tokens
+      : 0;
+  const safeImages = Number.isInteger(imageCount) && imageCount > 0 ? imageCount : 0;
+  const imageTokens = safeImages * TOKENS_PER_IMAGE;
+  const textTokens = Math.max(0, promptTokenCount - imageTokens);
+  const details = [
+    ...(textTokens > 0 ? [{ modality: 'TEXT', tokenCount: textTokens }] : []),
+    ...(imageTokens > 0 ? [{ modality: 'IMAGE', tokenCount: imageTokens }] : []),
+  ];
+  return {
+    totalTokens: promptTokenCount,
+    ...(promptTokenCount > 0 && details.length > 0 ? { promptTokensDetails: details } : {}),
+  };
+}
