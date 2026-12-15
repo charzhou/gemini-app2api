@@ -106,7 +106,15 @@ test('Responses supports consecutive function calls with separate results and re
   invalid(() => normalizeResponsesRequest({ input: [...input, input.at(-1)], tools: [flatTool] }), 'INVALID_TOOL_RESULT');
 });
 test('Responses rejects unsupported keys/types/legacy shapes rather than dropping them', () => {
-  for (const key of ['messages', 'previous_response_id', 'conversation', 'response_format', 'stream_options']) invalid(() => normalizeResponsesRequest({ input: 'hi', [key]: 'secret' }), 'UNSUPPORTED_PARAMETER', key);
+  for (const key of ['messages', 'previous_response_id', 'conversation', 'response_format']) invalid(() => normalizeResponsesRequest({ input: 'hi', [key]: 'secret' }), 'UNSUPPORTED_PARAMETER', key);
+  assert.equal(normalizeResponsesRequest({ input: 'hi', stream_options: null }).userPrompt, 'hi');
+  assert.equal(normalizeResponsesRequest({ input: 'hi', stream_options: {} }).userPrompt, 'hi');
+  assert.equal(normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { include_obfuscation: false } }).body.stream, true);
+  assert.equal(normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { include_usage: true, include_obfuscation: true } }).body.stream, true);
+  invalid(() => normalizeResponsesRequest({ input: 'hi', stream_options: 'secret' }), 'INVALID_STREAM_OPTIONS', 'stream_options');
+  invalid(() => normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { include_obfuscation: 'no' } }), 'INVALID_STREAM_OPTIONS', 'stream_options');
+  invalid(() => normalizeResponsesRequest({ input: 'hi', stream_options: { include_usage: true } }), 'INVALID_STREAM_OPTIONS', 'stream_options');
+  invalid(() => normalizeResponsesRequest({ input: 'hi', stream: true, stream_options: { extra: true } }), 'UNSUPPORTED_PARAMETER', 'stream_options.extra');
   invalid(() => normalizeResponsesRequest({ input: 'hi', truncation: 'secret' }), 'UNSUPPORTED_PARAMETER', 'truncation');
   assert.equal(normalizeResponsesRequest({ input: 'hi', user: 'u1', metadata: { k: 'v' }, service_tier: 'auto', truncation: 'auto', store: null }).userPrompt, 'hi');
   invalid(() => normalizeResponsesRequest({ input: 'hi', store: true }), 'UNSUPPORTED_STORE');

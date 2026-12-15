@@ -594,7 +594,10 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
   if (payload[RESPONSE_TOOL_IDENTITIES]) body[RESPONSE_TOOL_IDENTITIES] = payload[RESPONSE_TOOL_IDENTITIES];
   if (payload.stream_options !== undefined && payload.stream_options !== null) {
     if (!plainObject(payload.stream_options)) fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
-    keys(payload.stream_options, ['include_usage'], 'stream_options');
+    keys(payload.stream_options, ['include_usage', 'include_obfuscation'], 'stream_options');
+    if (payload.stream_options.include_obfuscation !== undefined && typeof payload.stream_options.include_obfuscation !== 'boolean') {
+      fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
+    }
     if (payload.stream_options.include_usage !== undefined) {
       if (!resolved.stream || typeof payload.stream_options.include_usage !== 'boolean') fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
       body.stream_options = { include_usage: payload.stream_options.include_usage };
@@ -667,11 +670,21 @@ function validateReasoningItem(item) {
 export function normalizeResponsesRequest(payload, { allowAutoModel = false, maxImages = MAX_IMAGES, includePrompts = true } = {}) {
   const imageLimit = resolveMaxImages(maxImages);
   const imageCache = createValidatedImageCache();
-  keys(payload, ['model', 'input', 'instructions', 'tools', 'tool_choice', 'thinking_level', 'reasoning_effort', 'stream', 'store', 'parallel_tool_calls', 'reasoning', 'include', 'prompt_cache_key', 'client_metadata', 'native_search', 'native_youtube', 'temperature', 'top_p', 'max_output_tokens', 'text', 'user', 'metadata', 'service_tier', 'truncation']);
+  keys(payload, ['model', 'input', 'instructions', 'tools', 'tool_choice', 'thinking_level', 'reasoning_effort', 'stream', 'stream_options', 'store', 'parallel_tool_calls', 'reasoning', 'include', 'prompt_cache_key', 'client_metadata', 'native_search', 'native_youtube', 'temperature', 'top_p', 'max_output_tokens', 'text', 'user', 'metadata', 'service_tier', 'truncation']);
   requestBudget(payload, { maxImages: imageLimit });
   validateInertOpenAIFields(payload, { responses: true });
   const compat = compatibility(payload, true);
   const resolved = settings(payload, { allowAutoModel });
+  if (payload.stream_options !== undefined && payload.stream_options !== null) {
+    if (!plainObject(payload.stream_options)) fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
+    keys(payload.stream_options, ['include_obfuscation', 'include_usage'], 'stream_options');
+    if (payload.stream_options.include_obfuscation !== undefined && typeof payload.stream_options.include_obfuscation !== 'boolean') {
+      fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
+    }
+    if (payload.stream_options.include_usage !== undefined) {
+      if (!resolved.stream || typeof payload.stream_options.include_usage !== 'boolean') fail('INVALID_STREAM_OPTIONS', 400, 'stream_options');
+    }
+  }
   const response_format = normalizeResponsesText(payload.text);
   const messages = [];
   if (payload.instructions !== undefined && payload.instructions !== null) messages.push({ role: 'system', content: text(payload.instructions) });

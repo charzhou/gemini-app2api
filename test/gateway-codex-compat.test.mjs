@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   NativeDirectProvider,
   normalizeChatRequest,
+  normalizeResponsesRequest,
 } from "../src/native-provider.mjs";
 import {
   lengthDelimited as m,
@@ -200,4 +201,31 @@ test("real gateway releases at most one call with parallel_tool_calls false and 
       assert.equal(row.toolCalls, 1);
       assert.equal(f.seen.length, 1); // committed output never triggers another generation
     }
+});
+
+test("Responses accepts Codex/OpenAI stream_options and rejects invalid stream_options", async (t) => {
+  assert.equal(normalizeResponsesRequest({ input: "hi", stream_options: null }).userPrompt, "hi");
+  assert.equal(normalizeResponsesRequest({ input: "hi", stream_options: {} }).userPrompt, "hi");
+  assert.equal(normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_obfuscation: false } }).body.stream, true);
+  assert.equal(normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_usage: true, include_obfuscation: true } }).body.stream, true);
+  assert.throws(() => normalizeResponsesRequest({ input: "hi", stream_options: "bad" }), { code: "INVALID_STREAM_OPTIONS" });
+  assert.throws(() => normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { include_obfuscation: "no" } }), { code: "INVALID_STREAM_OPTIONS" });
+  assert.throws(() => normalizeResponsesRequest({ input: "hi", stream_options: { include_usage: true } }), { code: "INVALID_STREAM_OPTIONS" });
+  assert.throws(() => normalizeResponsesRequest({ input: "hi", stream: true, stream_options: { extra: true } }), { code: "UNSUPPORTED_PARAMETER", param: "stream_options.extra" });
+
+  const f = await fixture({ turns: ["hello from responses"], allowFailover: false });
+  t.after(f.close);
+  const res = await fetch(f.base + "/v1/responses", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + f.key.key, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "gemini-neon",
+      input: "hi",
+      stream: true,
+      stream_options: { include_obfuscation: false, include_usage: true },
+    }),
+  });
+  assert.equal(res.status, 200);
+  const sse = await res.text();
+  assert.match(sse, /"type":"response\.completed"/);
 });
