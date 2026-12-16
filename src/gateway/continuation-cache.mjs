@@ -89,10 +89,10 @@ function normalizeMessageForPrefixKey(message, attachmentState = null, toolCallI
         arguments: canonicalJsonValue(parseBoundedJson(call.function.arguments)),
       };
     });
-    // Tool-call fences leave trailing "\n" separators in result.content that clients
-    // often drop or trim on replay; trim surrounding whitespace on tool-calling turns.
-    const normalizedContent = calls.length ? content.trim() : content;
-    return calls.length ? { role, content: normalizedContent, tool_calls: calls } : { role, content };
+    // Upstream replies (especially attachment/tool turns) often include leading/trailing
+    // blank newlines that clients trim on replay; trim surrounding whitespace consistently.
+    const normalizedContent = content.trim();
+    return calls.length ? { role, content: normalizedContent, tool_calls: calls } : { role, content: normalizedContent };
   }
   return { role, content };
 }

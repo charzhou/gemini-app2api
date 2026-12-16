@@ -1043,12 +1043,13 @@ test("prefix cache supports inline images/PDFs with content-hashed keys, delta-o
   assert.equal(seenTurns[0].continued, false);
   assert.equal(seenTurns[0].imageCount, 1);
 
-  // Turn 2: text-only follow-up referencing same red PNG -> hit with 0 wire attachments!
+  // Turn 2: text-only follow-up referencing same red PNG (and trimmed leading/trailing newlines
+  // on assistant text, matching Robin attachment replies) -> hit with 0 wire attachments!
   const r2 = await sendChat(f, {
     model: "gemini-neon",
     messages: [
       { role: "user", content: [{ type: "text", text: "Describe image" }, { type: "image_url", image_url: { url: pngRed } }] },
-      { role: "assistant", content: "MM_REPLY_1" },
+      { role: "assistant", content: "  MM_REPLY_1\n" },
       { role: "user", content: "What color was it?" },
     ],
   });
