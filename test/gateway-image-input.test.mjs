@@ -85,7 +85,8 @@ test('PNG/JPEG/WebP/GIF bytes, MIME and dimensions are validated without renderi
 
 test('remote/file URLs, noncanonical base64, MIME mismatch, truncation and animation fail safely', () => {
   for (const value of ['https://127.0.0.1/private', 'http://example.invalid/a.png', 'file:///tmp/a.png', 'blob:fixture']) rejected(() => decodeImageDataUrl(value), 'UNSUPPORTED_IMAGE_URL');
-  for (const value of ['data:image/png;base64,', 'data:image/png;base64,AAAA\n', 'data:image/png;base64,AB==', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:image/bmp;base64,Qk0=']) rejected(() => decodeImageDataUrl(value), 'INVALID_IMAGE_DATA_URL');
+  for (const value of ['data:image/png;base64,', 'data:image/png;base64,AAAA\n', 'data:image/png;base64,AB==', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:image/tiff;base64,SUkqAA==']) rejected(() => decodeImageDataUrl(value), 'INVALID_IMAGE_DATA_URL');
+  rejected(() => decodeImageDataUrl('data:image/bmp;base64,Qk0='), 'INVALID_IMAGE_BYTES');
   rejected(() => decodeImageDataUrl('data:image/gif;base64,R0lGODlh'), 'INVALID_IMAGE_BYTES');
   rejected(() => decodeImageDataUrl(url(PNG, 'image/jpeg')), 'INVALID_IMAGE_BYTES');
   const corrupt = Buffer.from(PNG); corrupt[29] ^= 1;
@@ -1420,4 +1421,105 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
   });
   const jMcpBadPdf = await rMcpBadPdf.json();
   assert.equal(jMcpBadPdf.result?.isError, true);
+});
+
+test('Native spreadsheet/Office/text/code documents and BMP images: structural validation, MIME aliases, and wire fileType=1', () => {
+  // Minimal valid ZIP container (PK\x03\x04 + PK\x05\x06 EOCD, >= 64B) for OOXML (.xlsx/.docx/.pptx)
+  const validZip = Buffer.concat([
+    Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+    Buffer.alloc(42, 0x20),
+    Buffer.from([0x50, 0x4b, 0x05, 0x06]),
+    Buffer.alloc(18, 0),
+  ]);
+  // Minimal valid 2x2 24-bit BMP
+  const validBmp = Buffer.alloc(54 + 16);
+  validBmp.write('BM', 0, 'ascii');
+  validBmp.writeUInt32LE(validBmp.length, 2);
+  validBmp.writeUInt32LE(54, 10);
+  validBmp.writeUInt32LE(40, 14);
+  validBmp.writeInt32LE(2, 18);
+  validBmp.writeInt32LE(2, 22);
+  validBmp.writeUInt16LE(1, 26);
+  validBmp.writeUInt16LE(24, 28);
+
+  const bmpDecoded = decodeImageDataUrl(url(validBmp, 'image/bmp'));
+  assert.equal(bmpDecoded.mimeType, 'image/bmp');
+  assert.equal(bmpDecoded.width, 2);
+  assert.equal(bmpDecoded.height, 2);
+  rejected(() => decodeImageDataUrl(url(validBmp.subarray(0, 20), 'image/bmp')), 'INVALID_IMAGE_BYTES');
+
+  const validCases = [
+    ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', validZip, 'xlsx'],
+    ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', validZip, 'docx'],
+    ['application/vnd.openxmlformats-officedocument.presentationml.presentation', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', validZip, 'pptx'],
+    ['application/rtf', 'application/rtf', Buffer.from('{\\rtf1\\ansi Hello}'), 'rtf'],
+    ['text/rtf', 'application/rtf', Buffer.from('{\\rtf1\\ansi Hello}'), 'rtf'],
+    ['text/csv', 'text/csv', Buffer.from('a,b\n1,2\n'), 'csv'],
+    ['application/csv', 'text/csv', Buffer.from('a,b\n1,2\n'), 'csv'],
+    ['text/tab-separated-values', 'text/tab-separated-values', Buffer.from('a\tb\n1\t2\n'), 'tsv'],
+    ['text/plain', 'text/plain', Buffer.from('hello world\n'), 'txt'],
+    ['text/markdown', 'text/markdown', Buffer.from('# Heading\n'), 'md'],
+    ['text/x-markdown', 'text/markdown', Buffer.from('# Heading\n'), 'md'],
+    ['application/json', 'application/json', Buffer.from('{"ok":true}\n'), 'json'],
+    ['application/xml', 'application/xml', Buffer.from('<root/>'), 'xml'],
+    ['text/xml', 'application/xml', Buffer.from('<root/>'), 'xml'],
+    ['text/html', 'text/html', Buffer.from('<p>hi</p>'), 'html'],
+    ['text/x-python', 'text/x-python', Buffer.from('print(1)\n'), 'py'],
+    ['text/javascript', 'text/javascript', Buffer.from('export const x = 1;\n'), 'js'],
+    ['application/javascript', 'text/javascript', Buffer.from('export const x = 1;\n'), 'js'],
+  ];
+
+  for (const [inputMime, expectedMime, bytes, ext] of validCases) {
+    assert.equal(NATIVE_ATTACHMENT_EXTENSIONS[expectedMime], ext);
+    const dataUrl = `data:${inputMime};base64,${bytes.toString('base64')}`;
+    const body = normalizeChatRequest({ messages: [user([{ type: 'file', file: { file_data: dataUrl, filename: `sample.${ext}` } }])] });
+    const built = buildCanonicalPrompt(body);
+    assert.equal(built.images.length, 1);
+    assert.equal(built.images[0].mimeType, expectedMime);
+    assert.equal(built.images[0].kind, 'document');
+    assert.ok(built.messages[0].content.includes(`[Attached user document 1: document-1.${ext}]`));
+  }
+
+  // Wire encoding uses fileType=1 for non-PDF documents and BMP (while PDF remains fileType=11)
+  const wire = buildClientGenerate({
+    userText: 'Read attachments',
+    images: [
+      { blobId: 'blob-xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+      { blobId: 'blob-csv', mimeType: 'text/csv' },
+      { blobId: 'blob-bmp', mimeType: 'image/bmp' },
+    ],
+    temporaryChat: true,
+    disableNativeTools: true,
+  });
+  const queryFields = parse(parse(wire).find(f => f.number === 1).payload);
+  const atts = queryFields.filter(f => f.number === 3).map(f => {
+    const inner = parse(f.payload);
+    const blob = parse(inner.find(x => x.number === 1).payload);
+    return {
+      fileType: blob.find(x => x.number === 2).payload[0],
+      mime: blob.find(x => x.number === 3).payload.toString('utf8'),
+      name: inner.find(x => x.number === 2).payload.toString('utf8'),
+    };
+  });
+  assert.deepEqual(atts, [
+    { fileType: 1, mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', name: 'document-1.xlsx' },
+    { fileType: 1, mime: 'text/csv', name: 'document-2.csv' },
+    { fileType: 1, mime: 'image/bmp', name: 'image-3.bmp' },
+  ]);
+
+  // Corrupt binary/text payloads must fail structural validation
+  const badCases = [
+    ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', Buffer.from('not a zip file at all')],
+    ['application/rtf', Buffer.from('plain text without rtf header')],
+    ['text/csv', Buffer.from([0x61, 0x00, 0x62])], // NUL byte
+    ['text/plain', Buffer.from([0xff, 0xfe, 0x80])], // invalid UTF-8
+  ];
+  for (const [mime, bad] of badCases) {
+    rejected(
+      () => normalizeChatRequest({ messages: [user([{ type: 'file', file: { file_data: `data:${mime};base64,${bad.toString('base64')}` } }])] }),
+      'INVALID_MEDIA_BYTES',
+    );
+  }
+  // SVG remains rejected as image
+  rejected(() => decodeImageDataUrl('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='), 'INVALID_IMAGE_DATA_URL');
 });

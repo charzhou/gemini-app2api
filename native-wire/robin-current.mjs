@@ -94,6 +94,7 @@ export const NATIVE_ATTACHMENT_EXTENSIONS = Object.freeze({
   'image/jpeg': 'jpg',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'image/bmp': 'bmp',
   'audio/mpeg': 'mp3',
   'audio/wav': 'wav',
   'audio/mp4': 'm4a',
@@ -106,14 +107,26 @@ export const NATIVE_ATTACHMENT_EXTENSIONS = Object.freeze({
   'video/quicktime': 'mov',
   'video/mpeg': 'mpeg',
   'application/pdf': 'pdf',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'application/rtf': 'rtf',
+  'text/csv': 'csv',
+  'text/tab-separated-values': 'tsv',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+  'application/json': 'json',
+  'application/xml': 'xml',
+  'text/html': 'html',
+  'text/x-python': 'py',
+  'text/javascript': 'js',
 });
 export function attachmentKindForMime(mimeType) {
   if (typeof mimeType !== 'string' || !Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType)) return null;
   if (mimeType.startsWith('image/')) return 'image';
   if (mimeType.startsWith('audio/')) return 'audio';
   if (mimeType.startsWith('video/')) return 'video';
-  if (mimeType === 'application/pdf') return 'document';
-  return null;
+  return 'document';
 }
 function imageAttachments(images) {
   if (!Array.isArray(images) || images.length > MAX_NATIVE_IMAGE_ATTACHMENTS) throw new TypeError('Invalid native images');

@@ -37,6 +37,7 @@ import {
   SUPPORTED_IMAGE_MIMES,
   AUDIO_FORMAT_MIMES,
   VIDEO_MIME_ALIASES,
+  DOCUMENT_MIME_ALIASES,
   createValidatedImageCache,
   normalizeImageUrl,
   normalizeAudioInput,
@@ -1291,8 +1292,11 @@ function normalizeToolsAndConfig(rawTools, rawToolConfig, ignoredParameters = nu
         if (!plainObject(tool.googleSearch)) {
           fail('UNSUPPORTED_TOOL_TYPE', 400, 'tools.googleSearch');
         }
-        if (Object.keys(tool.googleSearch).length > 0) {
-          fail('UNSUPPORTED_PARAMETER', 400, 'tools.googleSearch');
+        for (const [rawKey, val] of Object.entries(tool.googleSearch)) {
+          if (val !== undefined && val !== null) {
+            const canon = rawKey.includes('_') ? snakeToCamel(rawKey) : rawKey;
+            pushIgnoredParam(ignoredParameters, canon);
+          }
         }
         googleSearch = true;
       }
@@ -1480,7 +1484,9 @@ function normalizeInlineDataPart(rawInline, imageCache, { role = 'user', paramPr
   if (typeof inline.data !== 'string' || !inline.data.length) {
     fail('INVALID_MEDIA_BYTES', 400, `${paramPrefix}.data`);
   }
-  const mime = inline.mimeType.trim().toLowerCase();
+  const rawMime = inline.mimeType.trim().toLowerCase();
+  const semiIdx = rawMime.indexOf(';');
+  const mime = semiIdx >= 0 ? rawMime.slice(0, semiIdx).trim() : rawMime;
   const isImage = SUPPORTED_IMAGE_MIME_SET.has(mime);
   if (role !== 'user') {
     fail(isImage ? 'UNSUPPORTED_IMAGE_ROLE' : 'UNSUPPORTED_MEDIA_ROLE', 400, paramPrefix);
@@ -1508,8 +1514,9 @@ function normalizeInlineDataPart(rawInline, imageCache, { role = 'user', paramPr
       part: { type: 'video_url', video_url: { url: normalizeVideoUrl(dataUrl, imageCache) } },
     };
   }
-  if (mime === 'application/pdf') {
-    const dataUrl = `data:application/pdf;base64,${inline.data}`;
+  if (Object.hasOwn(DOCUMENT_MIME_ALIASES, mime)) {
+    const canonicalMime = DOCUMENT_MIME_ALIASES[mime];
+    const dataUrl = `data:${canonicalMime};base64,${inline.data}`;
     const docInput = {
       file_data: dataUrl,
       ...(inline.displayName !== undefined && inline.displayName !== null ? { filename: inline.displayName } : {}),
@@ -1523,7 +1530,7 @@ function normalizeInlineDataPart(rawInline, imageCache, { role = 'user', paramPr
 }
 
 function normalizeFileDataPart(rawFileData, imageCache, { role = 'user', allowYouTube = true, paramPrefix = 'contents.parts.fileData' } = {}) {
-  const fd = normalizeKeys(rawFileData, ['mimeType', 'fileUri'], paramPrefix);
+  const fd = normalizeKeys(rawFileData, ['mimeType', 'fileUri', 'displayName'], paramPrefix);
   if (typeof fd.fileUri !== 'string' || !fd.fileUri.trim() || !fd.fileUri.isWellFormed()) {
     fail('UNSUPPORTED_FILE_URI', 400, `${paramPrefix}.fileUri`);
   }
@@ -1571,7 +1578,28 @@ function normalizeFileDataPart(rawFileData, imageCache, { role = 'user', allowYo
   };
 }
 
-function normalizeSystemInstruction(rawSystem) {
+const PART_IGNORED_METADATA_KEYS = Object.freeze([
+  'spreadsheetMetadata',
+  'documentMetadata',
+  'audioMetadata',
+  'audioTranscription',
+  'mediaResolution',
+  'mediaProcessing',
+  'partMetadata',
+  'speechMetadata',
+  'videoMetadata',
+]);
+
+const FUNCTION_RESPONSE_PART_IGNORED_METADATA_KEYS = Object.freeze([
+  'spreadsheetMetadata',
+  'documentMetadata',
+  'audioMetadata',
+  'mediaResolution',
+  'mediaProcessing',
+  'videoMetadata',
+]);
+
+function normalizeSystemInstruction(rawSystem, ignoredParameters = null) {
   if (rawSystem === undefined || rawSystem === null) return null;
   const sys = normalizeKeys(rawSystem, ['role', 'parts'], 'systemInstruction');
   if (sys.role !== undefined && sys.role !== null) {
@@ -1584,12 +1612,15 @@ function normalizeSystemInstruction(rawSystem) {
   }
   const texts = [];
   for (const rawPart of sys.parts) {
-    const part = normalizeKeys(rawPart, ['text', 'thought', 'thoughtSignature'], 'systemInstruction.parts');
+    const part = normalizeKeys(rawPart, ['text', 'thought', 'thoughtSignature', 'partMetadata'], 'systemInstruction.parts');
     if (part.thought !== undefined && part.thought !== null && part.thought !== false) {
       fail('UNSUPPORTED_PARAMETER', 400, 'systemInstruction.parts.thought');
     }
     if (part.thoughtSignature !== undefined && part.thoughtSignature !== null) {
       strippedText(part.thoughtSignature, 'systemInstruction.parts.thoughtSignature');
+    }
+    if (part.partMetadata !== undefined && part.partMetadata !== null) {
+      pushIgnoredParam(ignoredParameters, 'partMetadata');
     }
     if (part.text === undefined) {
       fail('UNSUPPORTED_CONTENT_TYPE', 400, 'systemInstruction.parts');
@@ -1599,7 +1630,7 @@ function normalizeSystemInstruction(rawSystem) {
   return texts.join('');
 }
 
-function normalizeGeminiPart(rawPart, prefix = 'contents.parts') {
+function normalizeGeminiPart(rawPart, prefix = 'contents.parts', ignoredParameters = null) {
   const part = normalizeKeys(
     rawPart,
     [
@@ -1610,20 +1641,30 @@ function normalizeGeminiPart(rawPart, prefix = 'contents.parts') {
       'fileData',
       'functionCall',
       'functionResponse',
-      'videoMetadata',
       'executableCode',
       'codeExecutionResult',
+      'toolCall',
+      'toolResponse',
+      ...PART_IGNORED_METADATA_KEYS,
     ],
     prefix,
   );
-  if (part.videoMetadata !== undefined && part.videoMetadata !== null) {
-    fail('UNSUPPORTED_PARAMETER', 400, `${prefix}.videoMetadata`);
+  for (const metaKey of PART_IGNORED_METADATA_KEYS) {
+    if (part[metaKey] !== undefined && part[metaKey] !== null) {
+      pushIgnoredParam(ignoredParameters, metaKey);
+    }
   }
   if (part.executableCode !== undefined && part.executableCode !== null) {
     fail('UNSUPPORTED_CONTENT_TYPE', 400, `${prefix}.executableCode`);
   }
   if (part.codeExecutionResult !== undefined && part.codeExecutionResult !== null) {
     fail('UNSUPPORTED_CONTENT_TYPE', 400, `${prefix}.codeExecutionResult`);
+  }
+  if (part.toolCall !== undefined && part.toolCall !== null) {
+    fail('UNSUPPORTED_CONTENT_TYPE', 400, `${prefix}.toolCall`);
+  }
+  if (part.toolResponse !== undefined && part.toolResponse !== null) {
+    fail('UNSUPPORTED_CONTENT_TYPE', 400, `${prefix}.toolResponse`);
   }
   if (part.thought !== undefined && part.thought !== null && typeof part.thought !== 'boolean') {
     fail('INVALID_REQUEST', 400, `${prefix}.thought`);
@@ -1768,7 +1809,7 @@ export function normalizeGeminiGenerateRequest(
     let hasRemoteImages = false;
 
     for (const rawPart of singleContent.parts) {
-      const part = normalizeGeminiPart(rawPart, 'contents.parts');
+      const part = normalizeGeminiPart(rawPart, 'contents.parts', ignoredParameters);
       if (part.thought === true) {
         fail('UNSUPPORTED_PARAMETER', 400, 'contents.parts.thought');
       }
@@ -1868,7 +1909,7 @@ export function normalizeGeminiGenerateRequest(
   const policy = compileToolPolicy(activeTools, toolChoice);
 
   const messages = [];
-  const systemText = normalizeSystemInstruction(root.systemInstruction);
+  const systemText = normalizeSystemInstruction(root.systemInstruction, ignoredParameters);
   if (systemText !== null) {
     messages.push({ role: 'system', content: systemText });
   }
@@ -1919,7 +1960,7 @@ export function normalizeGeminiGenerateRequest(
       const toolCalls = [];
 
       for (const rawPart of item.parts) {
-        const part = normalizeGeminiPart(rawPart, 'contents.parts');
+        const part = normalizeGeminiPart(rawPart, 'contents.parts', ignoredParameters);
         const payloads = ['text', 'inlineData', 'fileData', 'functionCall', 'functionResponse'].filter(
           (k) => part[k] !== undefined && part[k] !== null,
         );
@@ -1941,7 +1982,10 @@ export function normalizeGeminiGenerateRequest(
           textChunks.push(textValue(part.text, 'contents.parts.text'));
         } else if (kind === 'functionCall') {
           hasToolHistory = true;
-          const fc = normalizeKeys(part.functionCall, ['id', 'name', 'args'], 'contents.parts.functionCall');
+          const fc = normalizeKeys(part.functionCall, ['id', 'name', 'args', 'willContinue'], 'contents.parts.functionCall');
+          if (fc.willContinue !== undefined && fc.willContinue !== null) {
+            pushIgnoredParam(ignoredParameters, 'willContinue');
+          }
           if (typeof fc.name !== 'string' || !TOOL_NAME_RE.test(fc.name)) {
             fail('INVALID_TOOL_CALL', 400, 'contents.parts.functionCall.name');
           }
@@ -1994,7 +2038,7 @@ export function normalizeGeminiGenerateRequest(
     const userParts = [];
 
     for (const rawPart of item.parts) {
-      const part = normalizeGeminiPart(rawPart, 'contents.parts');
+      const part = normalizeGeminiPart(rawPart, 'contents.parts', ignoredParameters);
       if (part.thought === true) {
         fail('UNSUPPORTED_PARAMETER', 400, 'contents.parts.thought');
       }
@@ -2075,10 +2119,15 @@ export function normalizeGeminiGenerateRequest(
           for (const rawSubPart of fr.parts) {
             const sub = normalizeKeys(
               rawSubPart,
-              ['inlineData', 'fileData'],
+              ['inlineData', 'fileData', ...FUNCTION_RESPONSE_PART_IGNORED_METADATA_KEYS],
               'contents.parts.functionResponse.parts',
               { unknownCode: 'UNSUPPORTED_CONTENT_TYPE' },
             );
+            for (const metaKey of FUNCTION_RESPONSE_PART_IGNORED_METADATA_KEYS) {
+              if (sub[metaKey] !== undefined && sub[metaKey] !== null) {
+                pushIgnoredParam(ignoredParameters, metaKey);
+              }
+            }
             const subKinds = ['inlineData', 'fileData'].filter((k) => sub[k] !== undefined && sub[k] !== null);
             if (subKinds.length !== 1) {
               fail('INVALID_TOOL_RESULT', 400, 'contents.parts.functionResponse.parts');

@@ -853,7 +853,7 @@ test("multimodal inlineData (PNG + PDF) uploads cleanly and fileData enforces al
   assert.equal(allowedYtRes.status, 200);
   assert.equal((await allowedYtRes.json()).candidates[0].content.parts[0].text, "YouTube video summary");
 
-  // YouTube part with videoMetadata -> rejected 400
+  // YouTube part with videoMetadata -> accepted cleanly and videoMetadata recorded in X-Gemini-Ignored-Parameters
   const videoMetaRes = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
     body: {
       contents: [
@@ -865,6 +865,7 @@ test("multimodal inlineData (PNG + PDF) uploads cleanly and fileData enforces al
               fileData: {
                 mimeType: "video/mp4",
                 fileUri: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                displayName: "demo.mp4",
               },
               videoMetadata: { startOffset: "10s", endOffset: "20s" },
             },
@@ -873,8 +874,8 @@ test("multimodal inlineData (PNG + PDF) uploads cleanly and fileData enforces al
       ],
     },
   });
-  assert.equal(videoMetaRes.status, 400);
-  assert.equal((await videoMetaRes.json()).error.details[0].reason, "UNSUPPORTED_PARAMETER");
+  assert.equal(videoMetaRes.status, 200);
+  assert.ok((videoMetaRes.headers.get("x-gemini-ignored-parameters") || "").includes("videoMetadata"));
 
   // gs:// and Google Files API URIs (v1, v1beta, v1alpha, upload) rejected 400 UNSUPPORTED_FILE_URI
   for (const badUri of [
@@ -2303,4 +2304,175 @@ test("Gemini GenAI multi-turn tool calling hits prefix cache across ID-less repl
   assert.ok(j3.usageMetadata.cachedContentTokenCount > 200);
   assert.equal(f.app.overview().prefixCache.hits, 2);
   assert.equal(f.app.overview().prefixCache.misses, 0);
+});
+
+test("Gemini GenAI supports spreadsheets/Office/text/code/BMP inlineData, ignores official Part & FunctionResponsePart metadata, and keeps unsupported payloads fail-closed", async (t) => {
+  const uploadedMimes = [];
+  const replies = [
+    "Read spreadsheet and docs ok.",
+    "FunctionResponse spreadsheet ok.",
+    "Search with filter ok.",
+  ];
+  const f = await createCustomGateway(t, {
+    openTurn: () => ({
+      cancel() {},
+      events: (async function* () {
+        yield makeTextFrame({ text: replies.shift() || "ok" });
+        yield END_OK;
+      })(),
+    }),
+    uploadImages: async (_token, items) => {
+      uploadedMimes.push(items.map((i) => i.mimeType));
+      return items.map((i, idx) => ({ mimeType: i.mimeType, blobId: `blob_doc_${idx}` }));
+    },
+  });
+
+  const validZipB64 = Buffer.concat([
+    Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+    Buffer.alloc(42, 0x20),
+    Buffer.from([0x50, 0x4b, 0x05, 0x06]),
+    Buffer.alloc(18, 0),
+  ]).toString("base64");
+  const csvB64 = Buffer.from("a,b\n1,2\n").toString("base64");
+  const rtfB64 = Buffer.from("{\\rtf1\\ansi Hi}").toString("base64");
+  const jsB64 = Buffer.from("export const x = 1;\n").toString("base64");
+  const bmpBuf = Buffer.alloc(54 + 16);
+  bmpBuf.write("BM", 0, "ascii");
+  bmpBuf.writeUInt32LE(bmpBuf.length, 2);
+  bmpBuf.writeUInt32LE(54, 10);
+  bmpBuf.writeUInt32LE(40, 14);
+  bmpBuf.writeInt32LE(2, 18);
+  bmpBuf.writeInt32LE(2, 22);
+  bmpBuf.writeUInt16LE(1, 26);
+  bmpBuf.writeUInt16LE(24, 28);
+
+  // 1. All official non-payload Part metadata fields + verified spreadsheet/Office/text/BMP attachments
+  const r1 = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
+    body: {
+      systemInstruction: {
+        parts: [{ text: "Be concise.", partMetadata: { source: "sys" } }],
+      },
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { text: "Analyze attachments", partMetadata: { origin: "chat" }, speechMetadata: { voice: "default" } },
+            {
+              inlineData: {
+                mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                data: validZipB64,
+                displayName: "budget.xlsx",
+              },
+              spreadsheetMetadata: { sheetIndex: 1, visibleCells: "A1:D10", contentLayers: ["DATA", "FORMULAS"] },
+            },
+            {
+              inlineData: { mimeType: "text/csv; charset=utf-8", data: csvB64 },
+              spreadsheetMetadata: {},
+            },
+            {
+              inlineData: {
+                mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                data: validZipB64,
+              },
+              documentMetadata: { pageCount: 1 },
+            },
+            {
+              inlineData: { mimeType: "text/rtf", data: rtfB64 },
+              mediaResolution: { level: "MEDIA_RESOLUTION_MEDIUM" },
+            },
+            {
+              inlineData: { mimeType: "application/javascript", data: jsB64 },
+              audioMetadata: null,
+            },
+            {
+              inlineData: { mimeType: "image/bmp", data: bmpBuf.toString("base64") },
+              mediaProcessing: "DEFAULT",
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(r1.status, 200);
+  const ignored1 = r1.headers.get("x-gemini-ignored-parameters") || "";
+  for (const k of ["partMetadata", "speechMetadata", "spreadsheetMetadata", "documentMetadata", "mediaResolution", "mediaProcessing"]) {
+    assert.ok(ignored1.includes(k), `expected "${k}" in X-Gemini-Ignored-Parameters: ${ignored1}`);
+  }
+  assert.deepEqual(uploadedMimes[0], [
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "text/csv",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/rtf",
+    "text/javascript",
+    "image/bmp",
+  ]);
+
+  // 2. FunctionResponsePart with spreadsheetMetadata + CSV attachment + functionCall.willContinue
+  const r2 = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
+    body: {
+      tools: [{
+        functionDeclarations: [{
+          name: "export_sheet",
+          parameters: { type: "OBJECT", properties: {} },
+        }],
+      }],
+      contents: [
+        { role: "user", parts: [{ text: "Export data" }] },
+        { role: "model", parts: [{ functionCall: { id: "fc_1", name: "export_sheet", args: {}, willContinue: false } }] },
+        {
+          role: "user",
+          parts: [{
+            functionResponse: {
+              id: "fc_1",
+              name: "export_sheet",
+              response: { ok: true },
+              parts: [{
+                inlineData: { mimeType: "text/csv", data: csvB64 },
+                spreadsheetMetadata: { sheetIndex: 1 },
+              }],
+            },
+          }],
+        },
+      ],
+    },
+  });
+  assert.equal(r2.status, 200);
+  const ignored2 = r2.headers.get("x-gemini-ignored-parameters") || "";
+  assert.ok(ignored2.includes("willContinue"));
+  assert.ok(ignored2.includes("spreadsheetMetadata"));
+
+  // 3. googleSearch with optional sub-config (timeRangeFilter) accepted & recorded as ignored
+  const r3 = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
+    body: {
+      tools: [{ googleSearch: { timeRangeFilter: { startTime: "2026-01-01T00:00:00Z" } } }],
+      contents: [{ role: "user", parts: [{ text: "Latest news" }] }],
+    },
+  });
+  assert.equal(r3.status, 200);
+  assert.ok((r3.headers.get("x-gemini-ignored-parameters") || "").includes("timeRangeFilter"));
+
+  // 4. Unsupported content payloads & image/svg+xml & unknown Part keys still fail closed 400
+  const svgRes = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
+    body: {
+      contents: [{
+        role: "user",
+        parts: [{ inlineData: { mimeType: "image/svg+xml", data: Buffer.from("<svg/>").toString("base64") } }],
+      }],
+    },
+  });
+  assert.equal(svgRes.status, 400);
+  assert.equal((await svgRes.json()).error.details[0].reason, "UNSUPPORTED_MEDIA_FORMAT");
+
+  for (const badPart of [
+    { toolCall: { name: "x" } },
+    { toolResponse: { name: "x" } },
+    { executableCode: { language: "PYTHON", code: "1+1" } },
+    { codeExecutionResult: { outcome: "OUTCOME_OK", output: "2" } },
+  ]) {
+    const badRes = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
+      body: { contents: [{ role: "user", parts: [badPart] }] },
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal((await badRes.json()).error.details[0].reason, "UNSUPPORTED_CONTENT_TYPE");
+  }
 });

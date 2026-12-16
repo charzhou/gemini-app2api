@@ -31,6 +31,47 @@ export const VIDEO_MIME_ALIASES = Object.freeze({
   'video/mov': 'video/quicktime',
   'video/mpeg': 'video/mpeg',
 });
+export const DOCUMENT_MIME_ALIASES = Object.freeze({
+  'application/pdf': 'application/pdf',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/rtf': 'application/rtf',
+  'text/rtf': 'application/rtf',
+  'text/csv': 'text/csv',
+  'application/csv': 'text/csv',
+  'text/tab-separated-values': 'text/tab-separated-values',
+  'text/plain': 'text/plain',
+  'text/markdown': 'text/markdown',
+  'text/x-markdown': 'text/markdown',
+  'application/json': 'application/json',
+  'application/xml': 'application/xml',
+  'text/xml': 'application/xml',
+  'text/html': 'text/html',
+  'text/x-python': 'text/x-python',
+  'application/x-python-code': 'text/x-python',
+  'text/javascript': 'text/javascript',
+  'application/javascript': 'text/javascript',
+  'application/x-javascript': 'text/javascript',
+});
+const OOXML_MIMES = new Set([
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
+const TEXT_DOCUMENT_MIMES = new Set([
+  'text/csv',
+  'text/tab-separated-values',
+  'text/plain',
+  'text/markdown',
+  'application/json',
+  'application/xml',
+  'text/html',
+  'text/x-python',
+  'text/javascript',
+]);
+const ZIP_EOCD_SIG = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 const MAX_PIXELS = 40_000_000;
 const fail = (code, status = 400) => { throw protocolError(code, status); };
 const pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -200,6 +241,27 @@ function dimensions(bytes, mimeType) {
     if (!ended) fail('INVALID_IMAGE_BYTES');
     return [width, height];
   }
+  if (mimeType === 'image/bmp') {
+    if (bytes.length < 26 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) fail('INVALID_IMAGE_BYTES');
+    const fileSize = bytes.readUInt32LE(2);
+    const pixelOffset = bytes.readUInt32LE(10);
+    const dibSize = bytes.readUInt32LE(14);
+    if (fileSize > 0 && fileSize > bytes.length) fail('INVALID_IMAGE_BYTES');
+    let width, height;
+    if (dibSize === 12) {
+      width = bytes.readUInt16LE(18);
+      height = bytes.readUInt16LE(20);
+    } else if (dibSize >= 40 && dibSize <= 256) {
+      if (bytes.length < 14 + dibSize) fail('INVALID_IMAGE_BYTES');
+      width = bytes.readInt32LE(18);
+      const rawHeight = bytes.readInt32LE(22);
+      height = rawHeight < 0 ? -rawHeight : rawHeight;
+    } else {
+      fail('INVALID_IMAGE_BYTES');
+    }
+    if (width <= 0 || height <= 0 || pixelOffset < 14 + dibSize || pixelOffset >= bytes.length) fail('INVALID_IMAGE_BYTES');
+    return [width, height];
+  }
   fail('UNSUPPORTED_IMAGE_FORMAT');
 }
 const QUICKTIME_ATOMS = new Set(['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip', 'pnot']);
@@ -315,6 +377,25 @@ export function validateMediaContainer(bytes, mimeType) {
     if (eofIdx < 0 || tailStart + eofIdx <= headMatch.index + headMatch[0].length) fail('INVALID_MEDIA_BYTES');
     return;
   }
+  if (OOXML_MIMES.has(mimeType)) {
+    // OOXML packages (.xlsx/.docx/.pptx) are standard ZIP containers: verify local-file header
+    // and End-of-Central-Directory signature in the bounded ZIP tail without decompressing.
+    if (bytes.length < 64 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
+      fail('INVALID_MEDIA_BYTES');
+    }
+    const tail = bytes.subarray(Math.max(4, bytes.length - 65557));
+    if (tail.lastIndexOf(ZIP_EOCD_SIG) < 0) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  if (mimeType === 'application/rtf') {
+    if (bytes.length < 6 || bytes.toString('latin1', 0, 5) !== '{\\rtf') fail('INVALID_MEDIA_BYTES');
+    return;
+  }
+  if (TEXT_DOCUMENT_MIMES.has(mimeType)) {
+    if (bytes.includes(0)) fail('INVALID_MEDIA_BYTES');
+    try { utf8FatalDecoder.decode(bytes); } catch { fail('INVALID_MEDIA_BYTES'); }
+    return;
+  }
   fail('UNSUPPORTED_MEDIA_FORMAT');
 }
 function decodeStrictBase64(b64, invalidCode, tooLargeCode) {
@@ -397,8 +478,10 @@ export function createValidatedImageCache() {
     },
     encodeDocumentBytes(data, mimeType = 'application/pdf') {
       if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_MEDIA_BYTES');
+      const rawMime = typeof mimeType === 'string' ? mimeType.trim().toLowerCase() : '';
+      const canonicalMime = Object.hasOwn(DOCUMENT_MIME_ALIASES, rawMime) ? DOCUMENT_MIME_ALIASES[rawMime] : rawMime;
       const ownBytes = Buffer.from(data);
-      const decoded = decodeMediaBytes(ownBytes, mimeType);
+      const decoded = decodeMediaBytes(ownBytes, canonicalMime);
       if (decoded.kind !== 'document') fail('UNSUPPORTED_DOCUMENT_FORMAT');
       const url = `data:${decoded.mimeType};base64,${ownBytes.toString('base64')}`;
       if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('MEDIA_TOO_LARGE', 413);
@@ -511,8 +594,9 @@ export function decodeDocumentDataUrl(url, decodedCache) {
   }
   const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(url);
   if (!match) fail('INVALID_DOCUMENT_DATA_URL');
-  const mimeType = match[1].toLowerCase();
-  if (mimeType !== 'application/pdf') fail('UNSUPPORTED_DOCUMENT_FORMAT');
+  const rawMime = match[1].toLowerCase();
+  const mimeType = Object.hasOwn(DOCUMENT_MIME_ALIASES, rawMime) ? DOCUMENT_MIME_ALIASES[rawMime] : null;
+  if (!mimeType) fail('UNSUPPORTED_DOCUMENT_FORMAT');
   const b64 = match[2];
   const canonicalUrl = `data:${mimeType};base64,${b64}`;
   const canonicalCached = canonicalUrl !== url ? lookupValidatedCache(decodedCache, canonicalUrl, 'document') : null;
