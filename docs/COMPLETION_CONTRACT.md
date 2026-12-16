@@ -24,7 +24,7 @@
 - 因此，當已向下游交付可用內容（至少 `2,048 bytes` 文字或已通過驗證的工具呼叫）後發生上游中斷：
   - **Chat SSE** 以 `finish_reason: "stop"`（或 `"tool_calls"`）搭配擴展欄位 `incomplete: true`、`incomplete_details` 及 `[DONE]` 結束本輪交付。
   - **Responses SSE** 先補齊已交付項目的 `done` 事件，再送出帶 `incomplete: true` 與 `incomplete_details`（且 `response.error` 保持 `null`，以符合 OpenAI Responses schema 並避免嚴格 proxy 誤判重連）的 qualified `response.completed`。
-  - **Gemini GenAI（`:streamGenerateContent` 與 `:generateContent`）** 以 `finishReason: "OTHER"`（若本輪已交付通過驗證的 `functionCall`，則為 `"STOP"` 以免客戶端丟棄工具呼叫）搭配 `finishMessage` 與標頭 `X-Gemini-Incomplete: true` 平穩結束交付，**絕不偽造 `finishReason: "MAX_TOKENS"`**。
+  - **Gemini GenAI（`:streamGenerateContent` 與 `:generateContent`）** 比照 Chat `stop` 與 Responses `response.completed`，以 `finishReason: "STOP"`（不帶 `finishMessage`，避免 Google OneHarness 等嚴格 Agent 執行器因 `"OTHER"` 丟棄已交付內容並陷入重試迴圈）搭配標頭 `X-Gemini-Incomplete: true` 與內部 `res.incomplete = true` 平穩結束交付，**絕不偽造 `finishReason: "MAX_TOKENS"`**。
 - **結束本輪下游交付，不等於認證上游生成已完整完成。** `incomplete` / `X-Gemini-Incomplete: true` 屬於閘道標示；忽略擴展標頭或欄位的客戶端會保留已收到的內容，而支援檢查的客戶端可同時辨識回覆未完整。
 
 ### 必須維持的不變條件
@@ -113,14 +113,14 @@ Admission, quota, authentication, validation, cancellation, native-search, and a
 | Responses | yes | yes | usable text or validated calls | Delivered item `done` events, then `response.completed` qualified with `incomplete: true` on both event and response plus `incomplete_details` (`response.error: null` so strict Responses proxies do not misclassify delivered output as a transport failure) |
 | Responses | yes | yes | below usable gate, no calls | `response.incomplete` event with original failure details |
 | Gemini (`:generateContent` / `:streamGenerateContent`) | either | no | none | Allowlisted exhausted generation: **HTTP `422` `FAILED_PRECONDITION`** (`GENERATION_FAILED`) Google REST error envelope + `X-Should-Retry: false` before streaming starts; otherwise applicable Google REST error status |
-| Gemini (`:generateContent`) | no | — | partial | **HTTP 200** + `X-Gemini-Incomplete: true`, `finishReason: "OTHER"` (or `"STOP"` when carrying validated `functionCall` parts), and `finishMessage` (never `MAX_TOKENS`) |
-| Gemini (`:streamGenerateContent`) | `?alt=sse` or JSON array | yes | at/above `2,048`-byte gate, or any validated `functionCall` parts | Final `GenerateContentResponse` frame with `finishReason: "OTHER"` (or `"STOP"` when carrying validated `functionCall` parts) and `finishMessage` (`X-Gemini-Incomplete: true` is also sent on responses whose headers were not yet flushed; SSE closes without `[DONE]`; JSON array closes `]`; never `MAX_TOKENS`) |
+| Gemini (`:generateContent`) | no | — | partial | **HTTP 200** + `X-Gemini-Incomplete: true` and `finishReason: "STOP"` (no `finishMessage`; never `OTHER` or `MAX_TOKENS`) |
+| Gemini (`:streamGenerateContent`) | `?alt=sse` or JSON array | yes | at/above `2,048`-byte gate, or any validated `functionCall` parts | Final `GenerateContentResponse` frame with `finishReason: "STOP"` (no `finishMessage`, matching Chat `stop` / Responses `response.completed` so strict Gemini executors keep delivered output instead of retrying; `X-Gemini-Incomplete: true` is sent when headers were not yet flushed; SSE closes without `[DONE]`; JSON array closes `]`; never `MAX_TOKENS`) |
 | Gemini (`:streamGenerateContent`) | `?alt=sse` or JSON array | yes | below `2,048`-byte gate and no calls | Terminal Google REST error object emitted inside the stream (`?alt=sse` frame without `[DONE]` or closing JSON-array element); no normal `finishReason: "STOP"` |
 | any | any | yes | any | Socket write impossible: stream closes without a terminal event (caller must treat missing terminal signal as `unknown` / interrupted, never verified completion) |
 
 Two key invariants:
 
-1. **HTTP 200 alone does not prove complete upstream generation.** Always inspect `incomplete` / `status: "incomplete"` (OpenAI) or `X-Gemini-Incomplete: true` / `finishReason` / `finishMessage` (Gemini) when exact completeness matters.
+1. **HTTP 200 alone does not prove complete upstream generation.** Always inspect `incomplete` / `status: "incomplete"` (OpenAI) or `X-Gemini-Incomplete: true` (Gemini) when exact completeness matters.
 2. **A closed stream without a terminal event is `unknown`, not success.**
 
 ## 6. Failure inventory: responsibility and caller action

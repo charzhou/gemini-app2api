@@ -1479,7 +1479,7 @@ test('createGeminiResponseDelivery interrupt handles usable partial (>=2048B, to
     assert.equal(res.text(), '');
   }
 
-  // 2. Usable >= 2048B text interrupted -> finishReason: OTHER (never MAX_TOKENS) + finishMessage
+  // 2. Usable >= 2048B text interrupted -> finishReason: STOP (never OTHER or MAX_TOKENS), res.incomplete: true
   {
     const res = new MockRes();
     const delivery = createGeminiResponseDelivery({ res, model: 'gemini-neon', streamFormat: 'sse', promptChars: 35 });
@@ -1489,24 +1489,25 @@ test('createGeminiResponseDelivery interrupt handles usable partial (>=2048B, to
     assert.equal(delivery.incomplete, true);
     const payloads = res.ssePayloads();
     const last = payloads.at(-1);
-    assert.equal(last.candidates[0].finishReason, 'OTHER');
+    assert.equal(last.candidates[0].finishReason, 'STOP');
     assert.notEqual(last.candidates[0].finishReason, 'MAX_TOKENS');
-    assert.equal(last.candidates[0].finishMessage, 'Upstream generation interrupted before completion.');
+    assert.equal(last.candidates[0].finishMessage, undefined);
     assert.ok(last.usageMetadata);
   }
 
-  // 3. Validated tool call interrupted -> finishReason: STOP + finishMessage
+  // 3. Validated tool call interrupted -> finishReason: STOP (no finishMessage), res.incomplete: true
   {
     const res = new MockRes();
     const delivery = createGeminiResponseDelivery({ res, model: 'gemini-neon', streamFormat: 'sse' });
     await delivery.accept({ call: { id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"k":"v"}' } } });
     assert.equal(await delivery.interrupt({ code: 'NATIVE_STREAM_CLOSED_EARLY', status: 502 }), true);
+    assert.equal(res.incomplete, true);
     const last = res.ssePayloads().at(-1);
     assert.equal(last.candidates[0].finishReason, 'STOP');
-    assert.equal(last.candidates[0].finishMessage, 'Upstream generation interrupted before completion.');
+    assert.equal(last.candidates[0].finishMessage, undefined);
   }
 
-  // 4. Short < 2048B verified postOutputIdleStall -> usable partial with X-Gemini-Incomplete: true header
+  // 4. Short < 2048B verified postOutputIdleStall -> usable partial with X-Gemini-Incomplete: true header + STOP
   {
     const res = new MockRes();
     const delivery = createGeminiResponseDelivery({ res, model: 'gemini-neon', streamFormat: 'sse', deferEmptyStart: true });
@@ -1516,7 +1517,8 @@ test('createGeminiResponseDelivery interrupt handles usable partial (>=2048B, to
     assert.equal(res.headers['X-Gemini-Incomplete'], 'true');
     const payloads = res.ssePayloads();
     assert.equal(payloads[0].candidates[0].content.parts[0].text, 'Short verified answer.');
-    assert.equal(payloads[0].candidates[0].finishReason, 'OTHER');
+    assert.equal(payloads[0].candidates[0].finishReason, 'STOP');
+    assert.equal(payloads[0].candidates[0].finishMessage, undefined);
   }
 
   // 5. Short < 2048B ordinary failure (not usable) -> ends with Google error payload (no STOP/MAX_TOKENS)
@@ -1531,7 +1533,7 @@ test('createGeminiResponseDelivery interrupt handles usable partial (>=2048B, to
     assert.equal(parsed[1].error.status, 'UNAVAILABLE');
   }
 
-  // 6. Non-streaming partial interrupt -> HTTP 200 + X-Gemini-Incomplete: true + finishReason: OTHER
+  // 6. Non-streaming partial interrupt -> HTTP 200 + X-Gemini-Incomplete: true + finishReason: STOP (no finishMessage)
   {
     const res = new MockRes();
     const delivery = createGeminiResponseDelivery({ res, model: 'gemini-neon', streamFormat: null });
@@ -1546,8 +1548,8 @@ test('createGeminiResponseDelivery interrupt handles usable partial (>=2048B, to
     assert.equal(res.status, 200);
     assert.equal(res.headers['X-Gemini-Incomplete'], 'true');
     const body = JSON.parse(res.text());
-    assert.equal(body.candidates[0].finishReason, 'OTHER');
-    assert.equal(body.candidates[0].finishMessage, 'Upstream generation interrupted before completion.');
+    assert.equal(body.candidates[0].finishReason, 'STOP');
+    assert.equal(body.candidates[0].finishMessage, undefined);
   }
 });
 

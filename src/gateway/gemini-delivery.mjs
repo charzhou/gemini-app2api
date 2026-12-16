@@ -10,7 +10,6 @@ import { geminiErrorPayload } from './gemini-contract.mjs';
 
 const MAX = 8 * 1024 * 1024;
 const PREFIX_BYTES = 2048;
-const INTERRUPT_FINISH_MESSAGE = 'Upstream generation interrupted before completion.';
 
 const commonPrefixBytes = (prior, next) => {
   const limit = Math.min(prior.length, next.length);
@@ -610,8 +609,11 @@ export function createGeminiResponseDelivery(optionsOrRes = {}, maybeOptions = n
       if (!parts.length) parts.push({ text: '' });
       const payload = buildResponseChunk({
         parts,
-        finishReason: partialCalls.length ? 'STOP' : 'OTHER',
-        finishMessage: INTERRUPT_FINISH_MESSAGE,
+        // Deliberate delivery-completion compatibility matching OpenAI Chat `stop`
+        // and Responses `response.completed`: Google's GenAI clients (e.g. OneHarness)
+        // discard the entire delivered output and burn retry loops on `finishReason: "OTHER"`.
+        // Interruption visibility is preserved via `X-Gemini-Incomplete: true` and `res.incomplete`.
+        finishReason: 'STOP',
         usageMetadata,
       });
       wirePhase = 'settled';
@@ -645,8 +647,12 @@ export function createGeminiResponseDelivery(optionsOrRes = {}, maybeOptions = n
       await emitChunk(
         buildResponseChunk({
           parts: remainingText.length > 0 ? [{ text: remainingText }] : [],
-          finishReason: calls.length ? 'STOP' : 'OTHER',
-          finishMessage: INTERRUPT_FINISH_MESSAGE,
+          // Deliberate delivery-completion compatibility matching OpenAI Chat `stop`
+          // and Responses `response.completed`: emitting `OTHER` causes strict Gemini
+          // agent executors (e.g. OneHarness) to discard delivered text and retry in a loop.
+          // Never forge `MAX_TOKENS`; interruption visibility remains on `X-Gemini-Incomplete: true`
+          // and `res.incomplete = true`.
+          finishReason: 'STOP',
           usageMetadata,
         }),
         remainingText.length > 0 ? noteFirstPublishedText : null,

@@ -1731,7 +1731,7 @@ test("streaming contracts: SSE (no [DONE], keepalive ok), JSON-array (valid JSON
               throw Object.assign(new Error("early close"), { code: "NATIVE_STREAM_CLOSED_EARLY", status: 502 });
             }
             if (idx === 1) {
-              // Unary partial text -> X-Gemini-Incomplete: true + finishReason: OTHER
+              // Unary partial text -> X-Gemini-Incomplete: true + finishReason: STOP
               yield makeTextFrame({ text: longPrefix, complete: false });
               throw Object.assign(new Error("early close"), { code: "NATIVE_STREAM_CLOSED_EARLY", status: 502 });
             }
@@ -1741,7 +1741,7 @@ test("streaming contracts: SSE (no [DONE], keepalive ok), JSON-array (valid JSON
               throw Object.assign(new Error("early close"), { code: "NATIVE_STREAM_CLOSED_EARLY", status: 502 });
             }
             if (idx === 3) {
-              // Streaming tool call emitted (modelComplete) then wire closes early -> SSE finishReason: STOP + finishMessage
+              // Streaming tool call emitted (modelComplete) then wire closes early -> SSE finishReason: STOP
               yield makeTextFrame({ text: toolBlock, complete: true });
               throw Object.assign(new Error("early close"), { code: "NATIVE_STREAM_CLOSED_EARLY", status: 502 });
             }
@@ -1752,24 +1752,25 @@ test("streaming contracts: SSE (no [DONE], keepalive ok), JSON-array (valid JSON
       },
     });
 
-    // 1. Streaming JSON-array usable partial (>= 2048 B) -> finishReason: OTHER, never MAX_TOKENS
+    // 1. Streaming JSON-array usable partial (>= 2048 B) -> finishReason: STOP (never OTHER or MAX_TOKENS)
     const streamPartialRes = await f.gemini("/v1beta/models/gemini-neon:streamGenerateContent", {
       body: { contents: [{ role: "user", parts: [{ text: "Long partial" }] }] },
     });
     assert.equal(streamPartialRes.status, 200);
     const streamPartialArr = JSON.parse(await streamPartialRes.text());
-    assert.equal(streamPartialArr.at(-1).candidates[0].finishReason, "OTHER");
+    assert.equal(streamPartialArr.at(-1).candidates[0].finishReason, "STOP");
     assert.notEqual(streamPartialArr.at(-1).candidates[0].finishReason, "MAX_TOKENS");
-    assert.match(streamPartialArr.at(-1).candidates[0].finishMessage, /interrupted/i);
+    assert.equal(streamPartialArr.at(-1).candidates[0].finishMessage, undefined);
 
-    // 2. Unary partial text -> HTTP 200, X-Gemini-Incomplete: true, finishReason: OTHER
+    // 2. Unary partial text -> HTTP 200, X-Gemini-Incomplete: true, finishReason: STOP (no finishMessage)
     const unaryPartialRes = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
       body: { contents: [{ role: "user", parts: [{ text: "Unary partial" }] }] },
     });
     assert.equal(unaryPartialRes.status, 200);
     assert.equal(unaryPartialRes.headers.get("x-gemini-incomplete"), "true");
     const unaryPartial = await unaryPartialRes.json();
-    assert.equal(unaryPartial.candidates[0].finishReason, "OTHER");
+    assert.equal(unaryPartial.candidates[0].finishReason, "STOP");
+    assert.equal(unaryPartial.candidates[0].finishMessage, undefined);
     assert.equal(unaryPartial.candidates[0].content.parts[0].text, longPrefix);
 
     // 3. Tool call partial interruption -> finishReason: STOP + X-Gemini-Incomplete: true
@@ -1798,7 +1799,7 @@ test("streaming contracts: SSE (no [DONE], keepalive ok), JSON-array (valid JSON
     assert.equal(toolPartial.candidates[0].finishReason, "STOP");
     assert.equal(toolPartial.candidates[0].content.parts[0].functionCall.name, "fixture_lookup");
 
-    // 3b. Streaming SSE tool call partial interruption -> finishReason: STOP + finishMessage (never MAX_TOKENS)
+    // 3b. Streaming SSE tool call partial interruption -> finishReason: STOP (no finishMessage, never MAX_TOKENS)
     const toolSsePartialRes = await f.gemini("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
       body: {
         contents: [{ role: "user", parts: [{ text: "Stream tool then drop" }] }],
@@ -1822,7 +1823,7 @@ test("streaming contracts: SSE (no [DONE], keepalive ok), JSON-array (valid JSON
     const toolSseEvents = parseSseFrames(await toolSsePartialRes.text());
     assert.ok(toolSseEvents.some((e) => e.candidates?.[0]?.content?.parts?.[0]?.functionCall?.name === "fixture_lookup"));
     assert.equal(toolSseEvents.at(-1).candidates[0].finishReason, "STOP");
-    assert.match(toolSseEvents.at(-1).candidates[0].finishMessage, /interrupted/i);
+    assert.equal(toolSseEvents.at(-1).candidates[0].finishMessage, undefined);
 
     // 4. Exhausted zero-output -> HTTP 422 FAILED_PRECONDITION + X-Should-Retry: false
     const zeroOutRes = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
