@@ -1322,10 +1322,10 @@ test("googleSearch maps UTF-8 byte-offset groundingMetadata, allows unobserved d
 // ---------------------------------------------------------------------------
 
 test("thinkingConfig levels/budgets/conflicts and ignored advisory headers work cleanly", async (t) => {
-  const f = await fixture({ turns: ["T0", "T1", "T2", "B0", "B1", "B2"] });
+  const f = await fixture({ turns: ["T0", "T1", "T2", "B0", "B1", "B2", "Ignored non-context ok"] });
   t.after(f.close);
 
-  const send = (generationConfig, safetySettings) =>
+  const send = (generationConfig, safetySettings, extraTop = {}) =>
     f.request("/v1beta/models/gemini-neon:generateContent", {
       method: "POST",
       headers: { "x-goog-api-key": f.key.key },
@@ -1333,6 +1333,7 @@ test("thinkingConfig levels/budgets/conflicts and ignored advisory headers work 
         contents: [{ role: "user", parts: [{ text: "Think" }] }],
         generationConfig,
         ...(safetySettings ? { safetySettings } : {}),
+        ...extraTop,
       },
     });
 
@@ -1391,6 +1392,38 @@ test("thinkingConfig levels/budgets/conflicts and ignored advisory headers work 
   });
   assert.equal(conflict.status, 400);
   assert.equal((await conflict.json()).error.details[0].reason, "CONFLICTING_THINKING_SETTINGS");
+
+  // Non-context metadata/options like labels, serviceTier, mediaResolution, safetySettings.method are ignored (200)
+  const nonContext = await send(
+    {
+      mediaResolution: "MEDIA_RESOLUTION_HIGH",
+      responseLogprobs: true,
+      logprobs: 3,
+      routingConfig: { autoMode: {} },
+    },
+    [{ category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_ONLY_HIGH", method: "SEVERITY" }],
+    { labels: { client: "antigravity", env: "prod" }, serviceTier: "STANDARD" },
+  );
+  assert.equal(nonContext.status, 200);
+  const nonContextIgnored = nonContext.headers.get("x-gemini-ignored-parameters") || "";
+  for (const param of ["labels", "serviceTier", "safetySettings", "mediaResolution", "responseLogprobs", "logprobs", "routingConfig"]) {
+    assert.ok(nonContextIgnored.includes(param), `missing "${param}" in X-Gemini-Ignored-Parameters: ${nonContextIgnored}`);
+  }
+
+  // LLM-context unsupported params still fail closed 400 (cachedContent, unknown Part fields)
+  const cachedRes = await send({}, undefined, { cachedContent: "cachedContents/ctx-1" });
+  assert.equal(cachedRes.status, 400);
+  assert.equal((await cachedRes.json()).error.details[0].reason, "UNSUPPORTED_PARAMETER");
+
+  const unknownPartRes = await f.request("/v1beta/models/gemini-neon:generateContent", {
+    method: "POST",
+    headers: { "x-goog-api-key": f.key.key },
+    body: {
+      contents: [{ role: "user", parts: [{ text: "hello", unknownContextField: "x" }] }],
+    },
+  });
+  assert.equal(unknownPartRes.status, 400);
+  assert.equal((await unknownPartRes.json()).error.details[0].reason, "UNSUPPORTED_PARAMETER");
 });
 
 // ---------------------------------------------------------------------------

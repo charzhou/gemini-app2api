@@ -593,11 +593,27 @@ function snakeToCamel(name) {
   return name.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase());
 }
 
+const SAFE_IGNORED_PARAM_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const MAX_IGNORED_PARAMETERS = 32;
+
+function pushIgnoredParam(ignoredParameters, name) {
+  if (!Array.isArray(ignoredParameters) || typeof name !== 'string') return;
+  if (!SAFE_IGNORED_PARAM_RE.test(name)) return;
+  if (ignoredParameters.length >= MAX_IGNORED_PARAMETERS) return;
+  if (!ignoredParameters.includes(name)) ignoredParameters.push(name);
+}
+
 /** Normalize camelCase & snake_case keys on a protocol object.
- * Rejects duplicate camel+snake pairs on the same object with 400 INVALID_REQUEST,
- * and rejects unknown keys with 400 UNSUPPORTED_PARAMETER.
+ * Rejects duplicate camel+snake pairs on the same object with 400 INVALID_REQUEST.
+ * Unknown keys fail with 400 UNSUPPORTED_PARAMETER unless `allowExtra` is true,
+ * in which case `onExtra` is notified for non-null values.
  */
-function normalizeKeys(obj, allowedCamelKeys, prefix = '', { unknownCode = 'UNSUPPORTED_PARAMETER', allowExtra = false } = {}) {
+function normalizeKeys(
+  obj,
+  allowedCamelKeys,
+  prefix = '',
+  { unknownCode = 'UNSUPPORTED_PARAMETER', allowExtra = false, onExtra = null } = {},
+) {
   if (!plainObject(obj)) fail('INVALID_REQUEST', 400, prefix || null);
   const aliasToCamel = Object.create(null);
   for (const camel of allowedCamelKeys) {
@@ -620,6 +636,9 @@ function normalizeKeys(obj, allowedCamelKeys, prefix = '', { unknownCode = 'UNSU
     seenNormalized.add(canon);
     if (!Object.hasOwn(aliasToCamel, rawKey)) {
       if (allowExtra) {
+        if (onExtra && obj[rawKey] !== undefined && obj[rawKey] !== null) {
+          onExtra(canon, rawKey, obj[rawKey]);
+        }
         out[rawKey] = obj[rawKey];
         continue;
       }
@@ -929,7 +948,15 @@ const THINKING_LEVEL_MAP = Object.freeze({
 
 function normalizeThinkingConfig(rawConfig, ignoredParameters) {
   if (rawConfig === undefined || rawConfig === null) return 2;
-  const cfg = normalizeKeys(rawConfig, ['thinkingLevel', 'thinkingBudget', 'includeThoughts'], 'generationConfig.thinkingConfig');
+  const cfg = normalizeKeys(
+    rawConfig,
+    ['thinkingLevel', 'thinkingBudget', 'includeThoughts'],
+    'generationConfig.thinkingConfig',
+    {
+      allowExtra: true,
+      onExtra: (canon) => pushIgnoredParam(ignoredParameters, canon),
+    },
+  );
   const hasLevel = cfg.thinkingLevel !== undefined && cfg.thinkingLevel !== null;
   const hasBudget = cfg.thinkingBudget !== undefined && cfg.thinkingBudget !== null;
   if (hasLevel && hasBudget) {
@@ -962,7 +989,7 @@ function normalizeThinkingConfig(rawConfig, ignoredParameters) {
       fail('INVALID_REQUEST', 400, 'generationConfig.thinkingConfig.includeThoughts');
     }
     if (cfg.includeThoughts === true) {
-      ignoredParameters.push('includeThoughts');
+      pushIgnoredParam(ignoredParameters, 'includeThoughts');
     }
   }
   return level;
@@ -1002,25 +1029,28 @@ function normalizeGenerationConfig(rawConfig, ignoredParameters, ignoredTokenPar
       'routingConfig',
     ],
     'generationConfig',
+    {
+      allowExtra: true,
+      onExtra: (canon) => pushIgnoredParam(ignoredParameters, canon),
+    },
   );
 
-  // Explicit fail-closed unsupported features.
-  if (cfg.responseLogprobs !== undefined && cfg.responseLogprobs !== null) {
-    if (cfg.responseLogprobs !== false) {
-      fail('UNSUPPORTED_PARAMETER', 400, 'generationConfig.responseLogprobs');
-    }
+  // Non-context generationConfig options that cannot be forwarded to Robin are
+  // ignored cleanly and reported via X-Gemini-Ignored-Parameters.
+  if (cfg.responseLogprobs !== undefined && cfg.responseLogprobs !== null && cfg.responseLogprobs !== false) {
+    pushIgnoredParam(ignoredParameters, 'responseLogprobs');
   }
   if (cfg.logprobs !== undefined && cfg.logprobs !== null) {
-    fail('UNSUPPORTED_PARAMETER', 400, 'generationConfig.logprobs');
+    pushIgnoredParam(ignoredParameters, 'logprobs');
   }
   if (cfg.speechConfig !== undefined && cfg.speechConfig !== null) {
-    fail('UNSUPPORTED_PARAMETER', 400, 'generationConfig.speechConfig');
+    pushIgnoredParam(ignoredParameters, 'speechConfig');
   }
   if (cfg.mediaResolution !== undefined && cfg.mediaResolution !== null) {
-    fail('UNSUPPORTED_PARAMETER', 400, 'generationConfig.mediaResolution');
+    pushIgnoredParam(ignoredParameters, 'mediaResolution');
   }
   if (cfg.routingConfig !== undefined && cfg.routingConfig !== null) {
-    fail('UNSUPPORTED_PARAMETER', 400, 'generationConfig.routingConfig');
+    pushIgnoredParam(ignoredParameters, 'routingConfig');
   }
 
   if (cfg.candidateCount !== undefined && cfg.candidateCount !== null) {
@@ -1034,25 +1064,25 @@ function normalizeGenerationConfig(rawConfig, ignoredParameters, ignoredTokenPar
     if (typeof cfg.temperature !== 'number' || !Number.isFinite(cfg.temperature) || cfg.temperature < 0 || cfg.temperature > 2) {
       fail('INVALID_REQUEST', 400, 'generationConfig.temperature');
     }
-    ignoredParameters.push('temperature');
+    pushIgnoredParam(ignoredParameters, 'temperature');
   }
   if (cfg.topP !== undefined && cfg.topP !== null) {
     if (typeof cfg.topP !== 'number' || !Number.isFinite(cfg.topP) || cfg.topP < 0 || cfg.topP > 1) {
       fail('INVALID_REQUEST', 400, 'generationConfig.topP');
     }
-    ignoredParameters.push('topP');
+    pushIgnoredParam(ignoredParameters, 'topP');
   }
   if (cfg.topK !== undefined && cfg.topK !== null) {
     if (typeof cfg.topK !== 'number' || !Number.isFinite(cfg.topK) || cfg.topK < 1) {
       fail('INVALID_REQUEST', 400, 'generationConfig.topK');
     }
-    ignoredParameters.push('topK');
+    pushIgnoredParam(ignoredParameters, 'topK');
   }
   if (cfg.maxOutputTokens !== undefined && cfg.maxOutputTokens !== null) {
     if (typeof cfg.maxOutputTokens !== 'number' || !Number.isSafeInteger(cfg.maxOutputTokens) || cfg.maxOutputTokens < 1) {
       fail('INVALID_REQUEST', 400, 'generationConfig.maxOutputTokens');
     }
-    ignoredParameters.push('maxOutputTokens');
+    pushIgnoredParam(ignoredParameters, 'maxOutputTokens');
     ignoredTokenParameters.push('maxOutputTokens');
   }
   if (cfg.stopSequences !== undefined && cfg.stopSequences !== null) {
@@ -1063,25 +1093,25 @@ function normalizeGenerationConfig(rawConfig, ignoredParameters, ignoredTokenPar
     ) {
       fail('INVALID_REQUEST', 400, 'generationConfig.stopSequences');
     }
-    if (cfg.stopSequences.length > 0) ignoredParameters.push('stopSequences');
+    if (cfg.stopSequences.length > 0) pushIgnoredParam(ignoredParameters, 'stopSequences');
   }
   if (cfg.presencePenalty !== undefined && cfg.presencePenalty !== null) {
     if (typeof cfg.presencePenalty !== 'number' || !Number.isFinite(cfg.presencePenalty) || cfg.presencePenalty < -2 || cfg.presencePenalty > 2) {
       fail('INVALID_REQUEST', 400, 'generationConfig.presencePenalty');
     }
-    ignoredParameters.push('presencePenalty');
+    pushIgnoredParam(ignoredParameters, 'presencePenalty');
   }
   if (cfg.frequencyPenalty !== undefined && cfg.frequencyPenalty !== null) {
     if (typeof cfg.frequencyPenalty !== 'number' || !Number.isFinite(cfg.frequencyPenalty) || cfg.frequencyPenalty < -2 || cfg.frequencyPenalty > 2) {
       fail('INVALID_REQUEST', 400, 'generationConfig.frequencyPenalty');
     }
-    ignoredParameters.push('frequencyPenalty');
+    pushIgnoredParam(ignoredParameters, 'frequencyPenalty');
   }
   if (cfg.seed !== undefined && cfg.seed !== null) {
     if (typeof cfg.seed !== 'number' || !Number.isSafeInteger(cfg.seed)) {
       fail('INVALID_REQUEST', 400, 'generationConfig.seed');
     }
-    ignoredParameters.push('seed');
+    pushIgnoredParam(ignoredParameters, 'seed');
   }
 
   const thinkingLevel = normalizeThinkingConfig(cfg.thinkingConfig, ignoredParameters);
@@ -1153,9 +1183,12 @@ function normalizeGenerationConfig(rawConfig, ignoredParameters, ignoredTokenPar
   // Image config
   let imageConfig = null;
   if (cfg.imageConfig !== undefined && cfg.imageConfig !== null) {
-    const ic = normalizeKeys(cfg.imageConfig, ['aspectRatio', 'imageSize'], 'generationConfig.imageConfig');
+    const ic = normalizeKeys(cfg.imageConfig, ['aspectRatio', 'imageSize'], 'generationConfig.imageConfig', {
+      allowExtra: true,
+      onExtra: (canon) => pushIgnoredParam(ignoredParameters, canon),
+    });
     if (ic.imageSize !== undefined && ic.imageSize !== null) {
-      fail('UNSUPPORTED_PARAMETER', 400, 'generationConfig.imageConfig.imageSize');
+      pushIgnoredParam(ignoredParameters, 'imageSize');
     }
     let aspectRatio = null;
     if (ic.aspectRatio !== undefined && ic.aspectRatio !== null && ic.aspectRatio !== '') {
@@ -1176,7 +1209,7 @@ function normalizeSafetySettings(rawSettings, ignoredParameters) {
     fail('INVALID_REQUEST', 400, 'safetySettings');
   }
   for (const item of rawSettings) {
-    const setting = normalizeKeys(item, ['category', 'threshold'], 'safetySettings');
+    const setting = normalizeKeys(item, ['category', 'threshold'], 'safetySettings', { allowExtra: true });
     if (
       typeof setting.category !== 'string' ||
       !validBoundedUtf8(setting.category, 128) ||
@@ -1186,7 +1219,7 @@ function normalizeSafetySettings(rawSettings, ignoredParameters) {
       fail('INVALID_REQUEST', 400, 'safetySettings');
     }
   }
-  if (rawSettings.length > 0) ignoredParameters.push('safetySettings');
+  if (rawSettings.length > 0) pushIgnoredParam(ignoredParameters, 'safetySettings');
 }
 
 const UNSUPPORTED_TOOL_KEYS = new Set([
@@ -1200,7 +1233,7 @@ const UNSUPPORTED_TOOL_KEYS = new Set([
   'retrieval',
 ]);
 
-function normalizeToolsAndConfig(rawTools, rawToolConfig) {
+function normalizeToolsAndConfig(rawTools, rawToolConfig, ignoredParameters = null) {
   let googleSearch = false;
   const declaredTools = [];
 
@@ -1256,10 +1289,28 @@ function normalizeToolsAndConfig(rawTools, rawToolConfig) {
         for (const rawDecl of tool.functionDeclarations) {
           const decl = normalizeKeys(
             rawDecl,
-            ['name', 'description', 'parameters', 'parametersJsonSchema'],
+            ['name', 'description', 'parameters', 'parametersJsonSchema', 'response', 'behavior'],
             'tools.functionDeclarations',
-            { unknownCode: 'INVALID_TOOL_DECLARATION' },
+            {
+              allowExtra: true,
+              onExtra: (canon) => pushIgnoredParam(ignoredParameters, canon),
+            },
           );
+          if (decl.behavior !== undefined && decl.behavior !== null) {
+            if (typeof decl.behavior !== 'string') {
+              fail('INVALID_TOOL_DECLARATION', 400, 'tools.functionDeclarations.behavior');
+            }
+            const upperBehavior = decl.behavior.trim().toUpperCase();
+            if (upperBehavior === 'NON_BLOCKING') {
+              fail('UNSUPPORTED_PARAMETER', 400, 'tools.functionDeclarations.behavior');
+            }
+            if (upperBehavior !== 'BLOCKING' && upperBehavior !== 'UNSPECIFIED') {
+              pushIgnoredParam(ignoredParameters, 'behavior');
+            }
+          }
+          if (decl.response !== undefined && decl.response !== null) {
+            pushIgnoredParam(ignoredParameters, 'response');
+          }
           if (typeof decl.name !== 'string' || !TOOL_NAME_RE.test(decl.name)) {
             fail('INVALID_TOOL_DECLARATION', 400, 'tools.functionDeclarations.name');
           }
@@ -1301,12 +1352,19 @@ function normalizeToolsAndConfig(rawTools, rawToolConfig) {
 
   if (rawToolConfig !== undefined && rawToolConfig !== null) {
     hasToolConfig = true;
-    const tc = normalizeKeys(rawToolConfig, ['functionCallingConfig'], 'toolConfig');
+    const tc = normalizeKeys(rawToolConfig, ['functionCallingConfig'], 'toolConfig', {
+      allowExtra: true,
+      onExtra: (canon) => pushIgnoredParam(ignoredParameters, canon),
+    });
     if (tc.functionCallingConfig !== undefined && tc.functionCallingConfig !== null) {
       const fcc = normalizeKeys(
         tc.functionCallingConfig,
         ['mode', 'allowedFunctionNames'],
         'toolConfig.functionCallingConfig',
+        {
+          allowExtra: true,
+          onExtra: (canon) => pushIgnoredParam(ignoredParameters, canon),
+        },
       );
       if (fcc.mode !== undefined && fcc.mode !== null) {
         if (typeof fcc.mode !== 'string') {
@@ -1579,6 +1637,9 @@ export function normalizeGeminiGenerateRequest(
   const imageLimit = resolveMaxImages(maxImages);
   geminiRequestBudget(body, { maxImages: imageLimit });
 
+  const ignoredParameters = [];
+  const ignoredTokenParameters = [];
+
   const root = normalizeKeys(
     body,
     [
@@ -1591,6 +1652,11 @@ export function normalizeGeminiGenerateRequest(
       'safetySettings',
       'cachedContent',
     ],
+    '',
+    {
+      allowExtra: true,
+      onExtra: (canon) => pushIgnoredParam(ignoredParameters, canon),
+    },
   );
 
   if (root.cachedContent !== undefined && root.cachedContent !== null) {
@@ -1606,8 +1672,6 @@ export function normalizeGeminiGenerateRequest(
   const model = urlModel ?? bodyModel;
   if (!model) fail('MODEL_NOT_FOUND', 404, 'model');
 
-  const ignoredParameters = [];
-  const ignoredTokenParameters = [];
   normalizeSafetySettings(root.safetySettings, ignoredParameters);
   const { thinkingLevel, responseFormat, modalities, imageConfig } = normalizeGenerationConfig(
     root.generationConfig,
@@ -1629,7 +1693,7 @@ export function normalizeGeminiGenerateRequest(
     fail('UNSUPPORTED_RESPONSE_MODALITY', 400, 'generationConfig.responseModalities');
   }
   if (!wantsImage && imageConfig !== null) {
-    fail('UNSUPPORTED_PARAMETER', 400, 'generationConfig.imageConfig');
+    pushIgnoredParam(ignoredParameters, 'imageConfig');
   }
 
   // Validate contents array upfront.
@@ -1781,7 +1845,11 @@ export function normalizeGeminiGenerateRequest(
     fail('MODEL_NOT_FOUND', 404, 'model');
   }
 
-  const { googleSearch, activeTools, toolChoice } = normalizeToolsAndConfig(root.tools, root.toolConfig);
+  const { googleSearch, activeTools, toolChoice } = normalizeToolsAndConfig(
+    root.tools,
+    root.toolConfig,
+    ignoredParameters,
+  );
   const policy = compileToolPolicy(activeTools, toolChoice);
 
   const messages = [];
@@ -2160,6 +2228,8 @@ export function normalizeGeminiCountTokensRequest(body, { modelParam, maxImages 
       'safetySettings',
       'cachedContent',
     ],
+    '',
+    { allowExtra: true },
   );
 
   const hasWrapped = top.generateContentRequest !== undefined && top.generateContentRequest !== null;

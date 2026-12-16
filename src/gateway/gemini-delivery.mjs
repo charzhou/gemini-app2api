@@ -90,13 +90,21 @@ function toGeminiFunctionCallPart(call) {
   };
 }
 
+const SAFE_IGNORED_HEADER_TOKEN_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const MAX_IGNORED_HEADER_ENTRIES = 32;
+
 function mergeIgnoredList(ignoredParameters, ignoredTokenParameters) {
   const merged = [];
   for (const list of [ignoredParameters, ignoredTokenParameters]) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
-      if (typeof item === 'string' && item.length && !merged.includes(item)) {
+      if (
+        typeof item === 'string' &&
+        SAFE_IGNORED_HEADER_TOKEN_RE.test(item) &&
+        !merged.includes(item)
+      ) {
         merged.push(item);
+        if (merged.length >= MAX_IGNORED_HEADER_ENTRIES) return merged;
       }
     }
   }

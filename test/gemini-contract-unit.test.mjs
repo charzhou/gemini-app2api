@@ -549,17 +549,70 @@ test('thinkingConfig maps thinkingLevel & thinkingBudget, rejects conflicts and 
   failWith(() => mk({ thinkingBudget: 12.5 }), 'INVALID_THINKING_BUDGET', 400);
   failWith(() => mk({ thinkingLevel: 'DEEP_THINK' }), 'INVALID_THINKING_LEVEL', 400);
 
-  // Fail-closed unsupported options
+  // Fail-closed LLM context & hard output contract options
   const base = { contents: [{ parts: [{ text: 'hi' }] }] };
   failWith(() => normalizeGeminiGenerateRequest({ ...base, cachedContent: 'cachedContents/123' }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
   failWith(() => normalizeGeminiGenerateRequest({ ...base, generationConfig: { candidateCount: 2 } }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
   failWith(() => normalizeGeminiGenerateRequest({ ...base, generationConfig: { candidateCount: 0 } }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
-  failWith(() => normalizeGeminiGenerateRequest({ ...base, generationConfig: { responseLogprobs: true } }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
-  failWith(() => normalizeGeminiGenerateRequest({ ...base, generationConfig: { logprobs: 5 } }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
-  failWith(() => normalizeGeminiGenerateRequest({ ...base, generationConfig: { speechConfig: {} } }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
-  failWith(() => normalizeGeminiGenerateRequest({ ...base, generationConfig: { mediaResolution: 'MEDIA_RESOLUTION_HIGH' } }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
-  failWith(() => normalizeGeminiGenerateRequest({ ...base, generationConfig: { routingConfig: {} } }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
-  failWith(() => normalizeGeminiGenerateRequest({ ...base, unknownTopKey: true }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
+  failWith(() => normalizeGeminiGenerateRequest({ contents: [{ role: 'user', parts: [{ text: 'hi', unknownPartField: 1 }] }] }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
+  failWith(() => normalizeGeminiGenerateRequest({ ...base, systemInstruction: { parts: [{ text: 'sys', unknownSysPart: true }] } }, { modelParam: 'gemini-neon' }), 'UNSUPPORTED_PARAMETER', 400);
+
+  // Non-context metadata & unsupported config knobs are ignored cleanly instead of failing 400
+  const tolerated = normalizeGeminiGenerateRequest(
+    {
+      ...base,
+      labels: { env: 'prod', trace_id: 'abc' },
+      service_tier: 'STANDARD',
+      unknownTopKey: true,
+      'bad\r\nheader': 'ignored-but-never-in-header',
+      safetySettings: [{ category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE', method: 'SEVERITY' }],
+      generationConfig: {
+        responseLogprobs: true,
+        logprobs: 5,
+        speechConfig: { voiceConfig: {} },
+        mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+        routingConfig: { autoMode: {} },
+        imageConfig: { aspectRatio: '16:9', imageSize: '2K' },
+        thinkingConfig: { thinkingLevel: 'LOW', futureFlag: true },
+        enableEnhancedCivicAnswers: true,
+      },
+    },
+    { modelParam: 'gemini-neon' },
+  );
+  assert.equal(tolerated.kind, 'chat');
+  assert.equal(tolerated.canonical.thinking_level, 1);
+  for (const expected of [
+    'labels',
+    'serviceTier',
+    'unknownTopKey',
+    'safetySettings',
+    'responseLogprobs',
+    'logprobs',
+    'speechConfig',
+    'mediaResolution',
+    'routingConfig',
+    'imageSize',
+    'imageConfig',
+    'futureFlag',
+    'enableEnhancedCivicAnswers',
+  ]) {
+    assert.ok(tolerated.ignoredParameters.includes(expected), `expected "${expected}" in ignoredParameters`);
+  }
+  assert.ok(!tolerated.ignoredParameters.some((p) => p.includes('\r') || p.includes('\n')));
+
+  // Duplicate camel+snake of unknown top-level key still fails 400 INVALID_REQUEST
+  failWith(
+    () => normalizeGeminiGenerateRequest({ ...base, serviceTier: 'A', service_tier: 'B' }, { modelParam: 'gemini-neon' }),
+    'INVALID_REQUEST',
+    400,
+  );
+
+  // CountTokens also tolerates extra non-context metadata like labels alongside direct or wrapped requests
+  const counted = normalizeGeminiCountTokensRequest(
+    { labels: { env: 'dev' }, generateContentRequest: { ...base, labels: { env: 'dev' } } },
+    { modelParam: 'gemini-neon' },
+  );
+  assert.ok(counted.totalTokens >= 1);
 });
 
 // ---------------------------------------------------------------------------
@@ -1142,11 +1195,19 @@ test('responseModalities IMAGE and nano-banana auto-routing normalize image requ
     'UNSUPPORTED_MODEL',
     400,
   );
-  failWith(
-    () => normalizeGeminiGenerateRequest({ contents: [{ parts: [{ text: 'hi' }] }], generationConfig: { responseModalities: ['IMAGE'], imageConfig: { imageSize: '2K' } } }, { modelParam: 'nano-banana' }),
-    'UNSUPPORTED_PARAMETER',
-    400,
+  // imageConfig.imageSize and top-level labels are ignored cleanly on Nano Banana
+  const nanoWithSize = normalizeGeminiGenerateRequest(
+    {
+      labels: { job: 'banner' },
+      contents: [{ parts: [{ text: 'hi' }] }],
+      generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '16:9', imageSize: '2K' } },
+    },
+    { modelParam: 'nano-banana' },
   );
+  assert.equal(nanoWithSize.kind, 'image');
+  assert.equal(nanoWithSize.imageRequest.aspectRatio, '16:9');
+  assert.ok(nanoWithSize.ignoredParameters.includes('labels'));
+  assert.ok(nanoWithSize.ignoredParameters.includes('imageSize'));
   failWith(
     () =>
       normalizeGeminiGenerateRequest(
