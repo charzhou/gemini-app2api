@@ -1260,3 +1260,177 @@ test("prefix cache hits across client-rewritten tool_call IDs, trimmed tool-turn
   });
   assert.equal(dupIdPlan.eligible, false);
 });
+
+test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini GenAI Antigravity featured_plugins cacheable and output ZWS-free", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  const wireLog = [];
+  let turnNum = 0;
+  f.app.provider.openTurn = (_token, opts) => {
+    turnNum++;
+    const n = turnNum;
+    wireLog.push({
+      hasCont: Buffer.isBuffer(opts.continuation),
+      text: opts.messages[0].content,
+    });
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "headers", httpStatus: 200 };
+          yield { type: "frame", bytes: contFrame("c_gdocs_cache", `tok_${n}`) };
+          if (n === 1) {
+            // Stream echoed ZWS split across frames inside prose AND tool_call arguments,
+            // ending with a separate completion-only frame (text: null, completed: true).
+            yield { type: "frame", bytes: responseFrame("Inspecting Google\u200b", { convId: "c_gdocs_cache", completed: false }) };
+            yield { type: "frame", bytes: responseFrame("Inspecting Google\u200b Do", { convId: "c_gdocs_cache", completed: false }) };
+            yield {
+              type: "frame",
+              bytes: responseFrame(
+                'Inspecting Google\u200b Docs via plugin/g\u200bdocs\n```tool_call\n{"name":"read_file","arguments":{"path":"plugin/g\u200bdocs","url":"https://docs\u200b.google.com/d/1"}}\n```',
+                { convId: "c_gdocs_cache", completed: false },
+              ),
+            };
+            yield {
+              type: "frame",
+              bytes: m(1003, m(1, Buffer.concat([
+                m(2, Buffer.concat([m(1, Buffer.from("c_gdocs_cache")), m(2, Buffer.from("req_1"))])),
+                v(9, 1),
+                m(30, Buffer.from("Used 4 Neon High model")),
+                v(41, 3),
+                v(42, 2),
+              ]))),
+            };
+          } else if (n === 2) {
+            // Turn 2 delta has NO gdocs/Google Docs text, yet Robin echoes ZWS from Turn 1's cached memory.
+            yield {
+              type: "frame",
+              bytes: responseFrame("Confirmed plugin/g\u200bdocs and Google\u200b Sheets are ready.", { convId: "c_gdocs_cache", completed: true }),
+            };
+          } else {
+            // Turn 3: caller literally sent g\u200bdocs, so echoed g\u200bdocs must be preserved verbatim.
+            yield {
+              type: "frame",
+              bytes: responseFrame("Literal g\u200bdocs kept, Google\u200b Docs restored.", { convId: "c_gdocs_cache", completed: true }),
+            };
+          }
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  const parseGeminiSse = (body) => {
+    let text = "";
+    const calls = [];
+    for (const line of body.split("\n")) {
+      if (!line.startsWith("data: ")) continue;
+      const obj = JSON.parse(line.slice(6));
+      for (const p of obj?.candidates?.[0]?.content?.parts || []) {
+        if (typeof p.text === "string") text += p.text;
+        if (p.functionCall) calls.push(p.functionCall);
+      }
+    }
+    return { text, calls };
+  };
+
+  const sysInstruction = {
+    role: "user",
+    parts: [{
+      text: [
+        "<featured_plugins>",
+        "- Google Docs (antigravity-plugins-official/plugin/gdocs): Read docs.",
+        "- Google Sheets (antigravity-plugins-official/plugin/gsheets): Read sheets.",
+        "- Docs URL: https://docs.google.com/document/d/1",
+        "</featured_plugins>",
+      ].join("\n"),
+    }],
+  };
+  const geminiTools = [{
+    functionDeclarations: [{
+      name: "read_file",
+      description: "Read a file",
+      parameters: {
+        type: "OBJECT",
+        properties: { path: { type: "STRING" }, url: { type: "STRING" } },
+        required: ["path"],
+      },
+    }],
+  }];
+
+  // Turn 1: seed
+  const r1 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      systemInstruction: sysInstruction,
+      tools: geminiTools,
+      contents: [{ role: "user", parts: [{ text: "Check plugin/gdocs" }] }],
+    },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  const p1 = parseGeminiSse(await r1.text());
+  assert.equal(p1.text.trim(), "Inspecting Google Docs via plugin/gdocs");
+  assert.equal(p1.text.includes("\u200b"), false);
+  assert.equal(p1.calls.length, 1);
+  assert.deepEqual(p1.calls[0].args, { path: "plugin/gdocs", url: "https://docs.google.com/d/1" });
+  assert.equal(wireLog[0].hasCont, false);
+  assert.doesNotMatch(wireLog[0].text, /(?<![A-Za-z0-9])g(?:docs?|sheets?)(?![A-Za-z0-9])/i);
+  assert.doesNotMatch(wireLog[0].text, /(?<![A-Za-z0-9])google[ \t\r\n]{0,8}(?:docs?|sheets?)(?![A-Za-z0-9])/i);
+  assert.doesNotMatch(wireLog[0].text, /(?<![A-Za-z0-9])docs?\.google(?![A-Za-z0-9])/i);
+
+  // Turn 2: clean replay (ID stripped) + clean delta (no triggers in delta) -> HIT + unescapes Turn 1 memory echo!
+  const r2 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      systemInstruction: sysInstruction,
+      tools: geminiTools,
+      contents: [
+        { role: "user", parts: [{ text: "Check plugin/gdocs" }] },
+        {
+          role: "model",
+          parts: [
+            { text: "Inspecting Google Docs via plugin/gdocs" },
+            { functionCall: { name: "read_file", args: { url: "https://docs.google.com/d/1", path: "plugin/gdocs" } } },
+          ],
+        },
+        { role: "user", parts: [{ functionResponse: { name: "read_file", response: { ok: true } } }] },
+      ],
+    },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  const p2 = parseGeminiSse(await r2.text());
+  assert.equal(wireLog[1].hasCont, true);
+  assert.equal(p2.text, "Confirmed plugin/gdocs and Google Sheets are ready.");
+  assert.equal(p2.text.includes("\u200b"), false);
+
+  // Turn 3: caller explicitly sends literal g\u200bdocs -> HIT, g\u200bdocs preserved while Google\u200b Docs still restored!
+  const r3 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      systemInstruction: sysInstruction,
+      tools: geminiTools,
+      contents: [
+        { role: "user", parts: [{ text: "Check plugin/gdocs" }] },
+        {
+          role: "model",
+          parts: [
+            { text: "Inspecting Google Docs via plugin/gdocs" },
+            { functionCall: { name: "read_file", args: { path: "plugin/gdocs", url: "https://docs.google.com/d/1" } } },
+          ],
+        },
+        { role: "user", parts: [{ functionResponse: { name: "read_file", response: { ok: true } } }] },
+        { role: "model", parts: [{ text: "Confirmed plugin/gdocs and Google Sheets are ready." }] },
+        { role: "user", parts: [{ text: "Why does literal g\u200bdocs contain a zero-width space?" }] },
+      ],
+    },
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
+  const p3 = parseGeminiSse(await r3.text());
+  assert.equal(wireLog[2].hasCont, true);
+  assert.equal(p3.text, "Literal g\u200bdocs kept, Google Docs restored.");
+});

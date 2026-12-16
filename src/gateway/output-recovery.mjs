@@ -1,9 +1,117 @@
 // Only a fully completed, verified empty ordinary turn is recoverable automatically.
 // Never promote thoughts/shareable/structured output to an assistant answer.
-import { MODEL_MODES, canonicalModel } from '../openai-contract.mjs';
+import { MODEL_MODES, PROMPT_MAX_BYTES, canonicalModel } from '../openai-contract.mjs';
 import { parse } from '../../native-wire/protobuf.mjs';
 import { protocolError } from '../tool-protocol.mjs';
 export const EMPTY_RESPONSE_REASONS = Object.freeze(['no_text', 'whitespace_only', 'thoughts_only', 'post_parse_empty']);
+
+// Upstream Robin stalls indefinitely at completenessState=1 (never emitting cs=2/END_STREAM)
+// when ordinary query text contains Google Docs/Sheets triggers (`gdoc(s)`, `gsheet(s)`,
+// `google doc(s)`, `google sheet(s)`, `googledoc(s)`, `googlesheet(s)`, `docs.google`).
+// Inserting a zero-width space on the wire breaks the upstream trigger cleanly while keeping
+// canonical messages/hashes untouched, and reversible output unescaping strips any echoed ZWS.
+const ZWS = '\u200b';
+export const ROBIN_ESCAPE_G_SHORT = 1 << 0;
+export const ROBIN_ESCAPE_GOOGLE_WORD = 1 << 1;
+export const ROBIN_ESCAPE_DOCS_DOMAIN = 1 << 2;
+const ROBIN_ESCAPE_ALL = ROBIN_ESCAPE_G_SHORT | ROBIN_ESCAPE_GOOGLE_WORD | ROBIN_ESCAPE_DOCS_DOMAIN;
+
+const ESCAPE_G_SHORT_RE = /(?<![A-Za-z0-9])(g)(docs?|sheets?)(?![A-Za-z0-9])/gi;
+const ESCAPE_GOOGLE_WORD_RE = /(?<![A-Za-z0-9])(google)([ \t\r\n]{0,8})(docs?|sheets?)(?![A-Za-z0-9])/gi;
+const ESCAPE_DOCS_DOMAIN_RE = /(?<![A-Za-z0-9])(docs?)(\.google)(?![A-Za-z0-9])/gi;
+
+const UNESCAPE_G_SHORT_RE = /(?<![A-Za-z0-9])(g)\u200b(docs?|sheets?)(?![A-Za-z0-9])/gi;
+const UNESCAPE_GOOGLE_WORD_RE = /(?<![A-Za-z0-9])(google)\u200b([ \t\r\n]{0,8})(docs?|sheets?)(?![A-Za-z0-9])/gi;
+const UNESCAPE_DOCS_DOMAIN_RE = /(?<![A-Za-z0-9])(docs?)\u200b(\.google)(?![A-Za-z0-9])/gi;
+
+const PREFIX_G_SHORT_RE = /(?<![A-Za-z0-9])g$/i;
+const PREFIX_GOOGLE_WORD_RE = /(?<![A-Za-z0-9])google$/i;
+const PREFIX_DOCS_DOMAIN_RE = /(?<![A-Za-z0-9])docs?$/i;
+
+const PENDING_G_SHORT_AFTER_RE = /^(?:d(?:o(?:c(?:s)?)?)?|s(?:h(?:e(?:e(?:t(?:s)?)?)?)?)?)?$/i;
+const PENDING_GOOGLE_WORD_AFTER_RE = /^[ \t\r\n]{0,8}(?:d(?:o(?:c(?:s)?)?)?|s(?:h(?:e(?:e(?:t(?:s)?)?)?)?)?)?$/i;
+const PENDING_DOCS_DOMAIN_AFTER_RE = /^(?:\.(?:g(?:o(?:o(?:g(?:l(?:e)?)?)?)?)?)?)?$/i;
+
+export function normalizeRobinWireEscapeMask(mask) {
+  return Number.isSafeInteger(mask) ? (mask & ROBIN_ESCAPE_ALL) : 0;
+}
+
+export function escapeRobinStallTriggers(text, { maxBytes = PROMPT_MAX_BYTES } = {}) {
+  if (typeof text !== 'string' || !text.length) {
+    return { text, escapedMask: 0, literalCollisionMask: 0 };
+  }
+  let literalCollisionMask = 0;
+  if (text.includes(ZWS)) {
+    UNESCAPE_G_SHORT_RE.lastIndex = 0;
+    if (UNESCAPE_G_SHORT_RE.test(text)) literalCollisionMask |= ROBIN_ESCAPE_G_SHORT;
+    UNESCAPE_GOOGLE_WORD_RE.lastIndex = 0;
+    if (UNESCAPE_GOOGLE_WORD_RE.test(text)) literalCollisionMask |= ROBIN_ESCAPE_GOOGLE_WORD;
+    UNESCAPE_DOCS_DOMAIN_RE.lastIndex = 0;
+    if (UNESCAPE_DOCS_DOMAIN_RE.test(text)) literalCollisionMask |= ROBIN_ESCAPE_DOCS_DOMAIN;
+  }
+  let escapedMask = 0;
+  let out = text.replace(ESCAPE_G_SHORT_RE, (_m, a, b) => {
+    escapedMask |= ROBIN_ESCAPE_G_SHORT;
+    return `${a}${ZWS}${b}`;
+  });
+  out = out.replace(ESCAPE_GOOGLE_WORD_RE, (_m, a, ws, b) => {
+    escapedMask |= ROBIN_ESCAPE_GOOGLE_WORD;
+    return `${a}${ZWS}${ws}${b}`;
+  });
+  out = out.replace(ESCAPE_DOCS_DOMAIN_RE, (_m, a, b) => {
+    escapedMask |= ROBIN_ESCAPE_DOCS_DOMAIN;
+    return `${a}${ZWS}${b}`;
+  });
+  if (escapedMask === 0) {
+    return { text, escapedMask: 0, literalCollisionMask };
+  }
+  if (Number.isSafeInteger(maxBytes) && maxBytes > 0 && Buffer.byteLength(out, 'utf8') > maxBytes) {
+    return { text, escapedMask: 0, literalCollisionMask };
+  }
+  return { text: out, escapedMask, literalCollisionMask };
+}
+
+function findPendingRobinUnescapeHold(text, mask) {
+  const lastZws = text.lastIndexOf(ZWS);
+  if (lastZws < 0) return -1;
+  const after = text.slice(lastZws + 1);
+  if (after.length > 20) return -1;
+  const before = text.slice(Math.max(0, lastZws - 12), lastZws);
+  if ((mask & ROBIN_ESCAPE_G_SHORT) && PREFIX_G_SHORT_RE.test(before) && PENDING_G_SHORT_AFTER_RE.test(after)) {
+    return lastZws;
+  }
+  if ((mask & ROBIN_ESCAPE_GOOGLE_WORD) && PREFIX_GOOGLE_WORD_RE.test(before) && PENDING_GOOGLE_WORD_AFTER_RE.test(after)) {
+    return lastZws;
+  }
+  if ((mask & ROBIN_ESCAPE_DOCS_DOMAIN) && PREFIX_DOCS_DOMAIN_RE.test(before) && PENDING_DOCS_DOMAIN_AFTER_RE.test(after)) {
+    return lastZws;
+  }
+  return -1;
+}
+
+export function unescapeRobinStallTriggers(text, mask, { final = true } = {}) {
+  const activeMask = normalizeRobinWireEscapeMask(mask);
+  if (!activeMask || typeof text !== 'string' || !text.includes(ZWS)) return text;
+  let slice = text;
+  if (!final) {
+    const holdFrom = findPendingRobinUnescapeHold(text, activeMask);
+    if (holdFrom >= 0) slice = text.slice(0, holdFrom);
+  }
+  if (!slice.includes(ZWS)) return slice;
+  // Unescape in reverse escape order (docsDomain -> googleWord -> gShort) so overlapping
+  // sequences like `docs\u200b.google\u200bdocs` round-trip back to `docs.googledocs`.
+  let out = slice;
+  if (activeMask & ROBIN_ESCAPE_DOCS_DOMAIN) {
+    out = out.replace(UNESCAPE_DOCS_DOMAIN_RE, '$1$2');
+  }
+  if (activeMask & ROBIN_ESCAPE_GOOGLE_WORD) {
+    out = out.replace(UNESCAPE_GOOGLE_WORD_RE, '$1$2$3');
+  }
+  if (activeMask & ROBIN_ESCAPE_G_SHORT) {
+    out = out.replace(UNESCAPE_G_SHORT_RE, '$1$2');
+  }
+  return out;
+}
 export function inspectNativeOutput(fields, preParsedModelFields = null) {
   const singular = (list, number, wire = 2) => {
     const found = list.filter(field => field.number === number);

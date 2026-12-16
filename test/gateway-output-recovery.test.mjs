@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { NativeDirectProvider } from '../src/native-provider.mjs';
-import { isVerifiedEmptyResponse } from '../src/gateway/output-recovery.mjs';
+import {
+  isVerifiedEmptyResponse,
+  escapeRobinStallTriggers,
+  unescapeRobinStallTriggers,
+  ROBIN_ESCAPE_G_SHORT,
+  ROBIN_ESCAPE_GOOGLE_WORD,
+  ROBIN_ESCAPE_DOCS_DOMAIN,
+} from '../src/gateway/output-recovery.mjs';
 import { safeNativeEvidence } from '../src/gateway/native-evidence.mjs';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.mjs';
 import { fixture, tools, responseTools, toolBlock } from './gateway-fixture.mjs';
@@ -318,4 +325,129 @@ test('F1: mid-stream refusal or downgrade after committed >2KB prose or tool cal
     assert.equal(respEvents.at(-1).response.status, 'incomplete');
     assert.equal(respEvents.at(-1).response.error?.code, expectedCode);
   }
+});
+
+test('Robin wire stall-trigger escaping breaks Docs/Sheets triggers, skips non-triggers, respects maxBytes, and preserves streaming monotonicity', async () => {
+  const sample = [
+    'Google Workspace: Docs, Sheets, Slides, Drive, Calendar, Gmail.',
+    '- Google Docs (antigravity-plugins-official/plugin/gdocs)',
+    '- Google Sheets (antigravity-plugins-official/plugin/gsheets)',
+    '- Google Slides (antigravity-plugins-official/plugin/gslides)',
+    'my_gdocs_file foo_gsheets_bar gdoc gsheet googledoc googlesheets',
+    'https://docs.google.com/document/d/123 https://sheets.google.com/d/456',
+    'google-docs google_sheets logdocs gdocstring bgsheet docs.googledocs',
+  ].join('\n');
+
+  const escaped = escapeRobinStallTriggers(sample);
+  assert.equal(
+    escaped.escapedMask,
+    ROBIN_ESCAPE_G_SHORT | ROBIN_ESCAPE_GOOGLE_WORD | ROBIN_ESCAPE_DOCS_DOMAIN,
+  );
+  assert.equal(escaped.literalCollisionMask, 0);
+  // Every empirically proven Robin cs=1 trigger is broken on the wire.
+  assert.doesNotMatch(escaped.text, /(?<![A-Za-z0-9])g(?:docs?|sheets?)(?![A-Za-z0-9])/i);
+  assert.doesNotMatch(escaped.text, /(?<![A-Za-z0-9])google[ \t\r\n]{0,8}(?:docs?|sheets?)(?![A-Za-z0-9])/i);
+  assert.doesNotMatch(escaped.text, /(?<![A-Za-z0-9])docs?\.google(?![A-Za-z0-9])/i);
+  // Non-triggers remain byte-for-byte untouched.
+  for (const untouched of [
+    'Google Workspace',
+    'Google Slides',
+    'plugin/gslides',
+    'https://sheets.google.com/d/456',
+    'google-docs',
+    'google_sheets',
+    'logdocs',
+    'gdocstring',
+    'bgsheet',
+  ]) {
+    assert.ok(escaped.text.includes(untouched), `non-trigger unexpectedly modified: ${untouched}`);
+  }
+  // Exact round-trip unescape (including overlapping docs.googledocs).
+  assert.equal(unescapeRobinStallTriggers(escaped.text, escaped.escapedMask, { final: true }), sample);
+
+  // maxBytes overflow falls back cleanly without mutating text.
+  const overBudget = escapeRobinStallTriggers('gdocs', { maxBytes: 6 });
+  assert.equal(overBudget.text, 'gdocs');
+  assert.equal(overBudget.escapedMask, 0);
+
+  // Caller-supplied literal ZWS is detected via literalCollisionMask so it is not stripped.
+  const literal = escapeRobinStallTriggers('literal g\u200bdocs and Google Docs');
+  assert.equal(literal.literalCollisionMask, ROBIN_ESCAPE_G_SHORT);
+  assert.equal(literal.escapedMask, ROBIN_ESCAPE_GOOGLE_WORD);
+  const safeMask = literal.escapedMask & ~literal.literalCollisionMask;
+  assert.equal(
+    unescapeRobinStallTriggers('literal g\u200bdocs and Google\u200b Docs', safeMask, { final: true }),
+    'literal g\u200bdocs and Google Docs',
+  );
+
+  // Exhaustive char-by-char streaming monotonicity check (including trailing non-matches and EOF).
+  const allMask = ROBIN_ESCAPE_G_SHORT | ROBIN_ESCAPE_GOOGLE_WORD | ROBIN_ESCAPE_DOCS_DOMAIN;
+  const streamCases = [
+    ['Use plugin/g\u200bdocs)', 'Use plugin/gdocs)'],
+    ['Use plugin/g\u200bdocs', 'Use plugin/gdocs'],
+    ['Google\u200b Docs and Google\u200b Sheets!', 'Google Docs and Google Sheets!'],
+    ['https://docs\u200b.google.com/d/1', 'https://docs.google.com/d/1'],
+    ['docs\u200b.google\u200bdocs!', 'docs.googledocs!'],
+    ['docs\u200b.google\u200b docs', 'docs.google docs'],
+    ['g\u200bdoctest and Google\u200b docker ', 'g\u200bdoctest and Google\u200b docker '],
+    ['plain text without zws', 'plain text without zws'],
+  ];
+  for (const [wireOut, expected] of streamCases) {
+    let prev = '';
+    for (let i = 1; i <= wireOut.length; i++) {
+      const next = unescapeRobinStallTriggers(wireOut.slice(0, i), allMask, { final: false });
+      assert.ok(next.startsWith(prev), `non-monotonic at ${i} for ${JSON.stringify(wireOut)}: ${JSON.stringify(prev)} -> ${JSON.stringify(next)}`);
+      prev = next;
+    }
+    const finalOut = unescapeRobinStallTriggers(wireOut, allMask, { final: true });
+    assert.ok(finalOut.startsWith(prev), `non-monotonic final flush for ${JSON.stringify(wireOut)}`);
+    assert.equal(finalOut, expected);
+  }
+
+  // Provider streaming: separate completion-only frame (info.text === null, completed === true)
+  // flushes held tail cleanly without raising INVALID_NATIVE_RESPONSE or NON_MONOTONIC_NATIVE_RESPONSE.
+  let seenWire = '';
+  const streamProvider = new NativeDirectProvider(
+    { getValidAccessToken: async () => 'synthetic-access' },
+    {
+      openTurn: (_token, opts) => {
+        seenWire = opts.messages[0].content;
+        const f1 = wrap([
+          m(1, Buffer.concat([m(1, Buffer.from('resp-zws')), m(2, m(1, Buffer.from('Echo plugin/g\u200b')))])),
+          m(30, Buffer.from('Used 4 Neon High model')),
+          v(9, 0), v(41, 3), v(42, 2),
+        ]);
+        const f2 = wrap([
+          m(1, Buffer.concat([m(1, Buffer.from('resp-zws')), m(2, m(1, Buffer.from('Echo plugin/g\u200bdocs')))])),
+          m(30, Buffer.from('Used 4 Neon High model')),
+          v(9, 0), v(41, 3), v(42, 2),
+        ]);
+        const f3CompleteOnly = wrap([
+          m(30, Buffer.from('Used 4 Neon High model')),
+          v(9, 1), v(41, 3), v(42, 2),
+        ]);
+        return {
+          events: (async function* () {
+            yield { type: 'headers', httpStatus: 200 };
+            yield { type: 'frame', bytes: f1 };
+            yield { type: 'frame', bytes: f2 };
+            yield { type: 'frame', bytes: f3CompleteOnly };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+          })(),
+          cancel() {},
+        };
+      },
+    },
+  );
+  const chunks = [];
+  const res = await streamProvider.runTurn(
+    'synthetic',
+    { model: 'gemini-neon', messages: [{ role: 'user', content: 'Check plugin/gdocs please' }] },
+    ev => { if (ev.content) chunks.push(ev.content); },
+    { incrementalOutput: true },
+  );
+  assert.ok(seenWire.includes('plugin/g\u200bdocs'));
+  assert.equal(res.content, 'Echo plugin/gdocs');
+  assert.equal(chunks.join(''), 'Echo plugin/gdocs');
+  assert.equal(res.content.includes('\u200b'), false);
 });

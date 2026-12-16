@@ -851,7 +851,7 @@ export function createGateway({
                 ...baseTurnOptions,
                 wireMessages: continuationPlan.deltaMessages,
                 wireImages: continuationPlan.deltaImages,
-                continuation: { bytes: lease.contBytes, expectedConvId: lease.convId },
+                continuation: { bytes: lease.contBytes, expectedConvId: lease.convId, wireEscapeMask: lease.wireEscapeMask ?? 0 },
                 captureContinuation: true,
               });
               winningUsedDelta = true;
@@ -963,6 +963,7 @@ export function createGateway({
               nextPrefixHash,
               nextContBytes: result.continuationHandle.bytes,
               nextConvId: result.continuationHandle.conversationId,
+              nextWireEscapeMask: result.continuationHandle.wireEscapeMask ?? 0,
               savedWireBytes: winningSavedWireBytes,
             });
             leaseSettled = true;
@@ -974,6 +975,7 @@ export function createGateway({
               nextPrefixHash,
               contBytes: result.continuationHandle.bytes,
               convId: result.continuationHandle.conversationId,
+              wireEscapeMask: result.continuationHandle.wireEscapeMask ?? 0,
               guard: winningSeedGuard,
             });
           }

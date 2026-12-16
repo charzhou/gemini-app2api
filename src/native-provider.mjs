@@ -15,7 +15,7 @@ import { decodePassiveQuota, mergeQuotaObservation } from './gateway/quota.mjs';
 import { uploadNativeImages, createImageBlobCache, resolveNativeImageAttachments } from './gateway/image-upload.mjs';
 import { downloadRemoteImages } from './gateway/image-download.mjs';
 import { quotaDowngradeCode } from './gateway/quota-failover.mjs';
-import { inspectNativeOutput } from './gateway/output-recovery.mjs';
+import { inspectNativeOutput, escapeRobinStallTriggers, unescapeRobinStallTriggers, normalizeRobinWireEscapeMask } from './gateway/output-recovery.mjs';
 import { TOOL_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recovery.mjs';
 import { validateStructuredOutputText } from './gateway/structured-output.mjs';
 import { softErrorReason } from './gateway/soft-error.mjs';
@@ -353,7 +353,7 @@ export class NativeDirectProvider {
     const requiresHydrogen = body.model === 'gemini-hydrogen';
     const requiresNeon = body.model === 'gemini-neon';
     const requiresCarbon = body.model === 'gemini-carbon';
-    let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;
+    let rawText = '', rawUpstreamText = '', activeUnescapeMask = 0, frames = 0, received = 0, observedMode = null, observedThinking = null;
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
     let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
     let observedFallback = null, downgradeReason = null, observedAttribution = null;
@@ -543,13 +543,26 @@ export class NativeDirectProvider {
         }
       }
       if (controller.signal.aborted) await deadline;
+      const priorEscapeMask = normalizeRobinWireEscapeMask(continuationRequest?.wireEscapeMask);
+      let turnEscapeMask = 0;
+      activeUnescapeMask = priorEscapeMask;
+      let wireMessages = messages;
+      if (!body.native_search && !body.native_youtube && Array.isArray(messages) && messages.length === 1 && typeof messages[0]?.content === 'string') {
+        const escaped = escapeRobinStallTriggers(messages[0].content, { maxBytes: PROMPT_MAX_BYTES });
+        turnEscapeMask = escaped.escapedMask;
+        activeUnescapeMask = (priorEscapeMask | turnEscapeMask) & ~escaped.literalCollisionMask;
+        if (turnEscapeMask !== 0) {
+          wireMessages = [{ ...messages[0], content: escaped.text }];
+        }
+      }
+      const nextContinuationEscapeMask = normalizeRobinWireEscapeMask(priorEscapeMask | turnEscapeMask);
       // The product injects its independent transport; historical research ledgers are untouched.
       const STALE_BLOB_CODES = new Set(['NATIVE_HTTP_REJECTED', 'NATIVE_INVALID_STATUS', 'NATIVE_PRECONDITION_REQUIRED', 'NATIVE_TURN_FAILED']);
       for (let blobAttempt = 0; ; blobAttempt++) {
         phase = 'open';
         let markOpenHeaders = null;
         try { markOpenHeaders = context.timing?.openStart?.() ?? null; } catch {}
-        turn = openTurn(token, { messages, images: attachments, temporaryChat: true,
+        turn = openTurn(token, { messages: wireMessages, images: attachments, temporaryChat: true,
           ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
           modeCategory: isAutoModel ? null : modeCategory,
           thinkingLevel: isAutoModel ? null : body.thinking_level,
@@ -785,24 +798,33 @@ export class NativeDirectProvider {
           if (outputShape.nativeRefusalPresent) fail('NATIVE_RESPONSE_REFUSED', 422);
           let textProgressed = false;
           let rebased = false;
+          let upstreamTextProgressed = false;
+          let decodedText = info.text;
           if (info.text !== null) {
+            upstreamTextProgressed = info.text !== rawUpstreamText;
+            rawUpstreamText = info.text;
+            if (activeUnescapeMask) {
+              decodedText = unescapeRobinStallTriggers(info.text, activeUnescapeMask, { final: info.completed === true });
+            }
+          }
+          if (decodedText !== null) {
             const id = info.responseId || null;
             if (allowTextSnapshotReplacement && !id) fail('INVALID_NATIVE_RESPONSE');
             if (snapshotId !== null && id !== snapshotId) fail('INVALID_NATIVE_RESPONSE');
-            const extendsPrior = info.text.startsWith(rawText);
+            const extendsPrior = decodedText.startsWith(rawText);
             if (!extendsPrior) {
               const committed = committedOutput();
               // Validate identity BEFORE asking the sink to discard any buffered data.
               if (!id || snapshotId !== id) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
                 phase: 'decode', nonMonotonicSite: 'snapshot_identity', sameResponseIdentity: false,
-                snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
-                snapshotCommonPrefixBytes: commonPrefixBytes(rawText, info.text), ...committed });
+                snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(decodedText),
+                snapshotCommonPrefixBytes: commonPrefixBytes(rawText, decodedText), ...committed });
               if (incremental && (committed.publishedBytes || committed.toolCallCount)) {
-                if (!tryRebaseLive(info.text)) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
+                if (!tryRebaseLive(decodedText)) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
                   phase: 'decode', nonMonotonicSite: 'snapshot_stream', sameResponseIdentity: true,
-                  snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
-                  snapshotCommonPrefixBytes: commonPrefixBytes(rawText, info.text), ...committed });
-                note('snapshot_rebase', { priorBytes: Buffer.byteLength(rawText), nextBytes: Buffer.byteLength(info.text) });
+                  snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(decodedText),
+                  snapshotCommonPrefixBytes: commonPrefixBytes(rawText, decodedText), ...committed });
+                note('snapshot_rebase', { priorBytes: Buffer.byteLength(rawText), nextBytes: Buffer.byteLength(decodedText) });
                 rebased = true;
               } else if (incremental) {
                 if (liveSyncedLength > 0) await deliver({ reset: true, sameResponseIdentity: true, response: identity });
@@ -815,18 +837,33 @@ export class NativeDirectProvider {
               thoughtHighWaterBytes = 0;
               allowThoughtRebase = false;
             }
-            if (info.text !== rawText) {
+            if (decodedText !== rawText || upstreamTextProgressed) {
               const progressAt = Date.now();
               modelComplete = info.completed;
               modelCompleteAt = modelComplete ? progressAt : null;
               lastTextProgressAt = progressAt;
               lastGenerationProgressAt = progressAt;
               allowThoughtRebase = true;
-              textProgressed = true;
+              textProgressed = decodedText !== rawText;
             }
-            rawText = info.text;
-          } else if (snapshotId !== null && info.responseId && info.responseId !== snapshotId) {
-            fail('INVALID_NATIVE_RESPONSE');
+            rawText = decodedText;
+          } else {
+            if (snapshotId !== null && info.responseId && info.responseId !== snapshotId) {
+              fail('INVALID_NATIVE_RESPONSE');
+            }
+            if (info.completed === true && activeUnescapeMask && rawUpstreamText.length > 0) {
+              const flushed = unescapeRobinStallTriggers(rawUpstreamText, activeUnescapeMask, { final: true });
+              if (flushed !== rawText && flushed.startsWith(rawText)) {
+                rawText = flushed;
+                const progressAt = Date.now();
+                modelComplete = true;
+                modelCompleteAt = progressAt;
+                lastTextProgressAt = progressAt;
+                lastGenerationProgressAt = progressAt;
+                allowThoughtRebase = true;
+                textProgressed = true;
+              }
+            }
           }
           // Completion evidence applies ONLY after frame identity and monotonicity checks succeed.
           if (!textProgressed) {
@@ -1038,7 +1075,7 @@ export class NativeDirectProvider {
         frames,
         thinkingLevel: observedThinking,
         continued: Boolean(continuationRequest),
-        ...(cleanWireComplete ? { continuationHandle: { conversationId: capturedContinuation.conversationId, bytes: Buffer.from(capturedContinuation.bytes) } } : {}),
+        ...(cleanWireComplete ? { continuationHandle: { conversationId: capturedContinuation.conversationId, bytes: Buffer.from(capturedContinuation.bytes), wireEscapeMask: nextContinuationEscapeMask } } : {}),
       };
       const effort = body.reasoning_effort ?? body.reasoning?.effort;
       if (effort !== undefined) result.requestedReasoningEffort = effort;
@@ -1061,7 +1098,20 @@ export class NativeDirectProvider {
       const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(error?.code);
       const releaseHeld = snapshotAccepted && (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
       if (incremental && !liveToolError && modeVerified && !sinkFailed) {
-        try { await publish(liveSplitter.flush({ interrupted: true }), { final: releaseHeld }); }
+        try {
+          if (snapshotAccepted && activeUnescapeMask && rawUpstreamText.length > 0) {
+            const flushedTail = unescapeRobinStallTriggers(rawUpstreamText, activeUnescapeMask, { final: true });
+            if (flushedTail.startsWith(rawText) && flushedTail.length > rawText.length) {
+              rawText = flushedTail;
+              if (liveSyncedLength < rawText.length) {
+                const delta = rawText.slice(liveSyncedLength);
+                liveSyncedLength = rawText.length;
+                await publish(liveSplitter.push(delta));
+              }
+            }
+          }
+          await publish(liveSplitter.flush({ interrupted: true }), { final: releaseHeld });
+        }
         catch (flushError) {
           if (sinkFailed) error = flushError;
           else if (releaseHeld && deferCalls) {

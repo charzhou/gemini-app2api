@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-response-limits.mjs";
+import { normalizeRobinWireEscapeMask } from "./output-recovery.mjs";
 import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.mjs";
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
@@ -489,9 +490,10 @@ export class ContinuationCache {
       accountId: entry.accountId,
       convId: entry.convId,
       contBytes: Buffer.from(entry.contBytes),
+      wireEscapeMask: entry.wireEscapeMask ?? 0,
       turns: entry.turns,
       epoch: leaseGuard.epoch,
-      commit: ({ nextPrefixHash, nextContBytes, nextConvId, savedWireBytes = 0 } = {}) => {
+      commit: ({ nextPrefixHash, nextContBytes, nextConvId, nextWireEscapeMask = undefined, savedWireBytes = 0 } = {}) => {
         if (finished) return false;
         finished = true;
         if (
@@ -526,6 +528,9 @@ export class ContinuationCache {
         this.#byKey.delete(entry.key);
         entry.key = nextKey;
         entry.contBytes = Buffer.from(nextContBytes);
+        if (nextWireEscapeMask !== undefined) {
+          entry.wireEscapeMask = normalizeRobinWireEscapeMask(nextWireEscapeMask);
+        }
         entry.turns = nextTurns;
         entry.lastUsedAt = commitNow;
         entry.leased = false;
@@ -552,7 +557,7 @@ export class ContinuationCache {
     };
   }
 
-  commitSeed({ owner, partition, accountId, nextPrefixHash, contBytes, convId, enabledEpoch = null, guard = null }) {
+  commitSeed({ owner, partition, accountId, nextPrefixHash, contBytes, convId, wireEscapeMask = 0, enabledEpoch = null, guard = null }) {
     if (guard) {
       if (!this.#guardValid(guard, owner, accountId)) return false;
     } else if (enabledEpoch !== this.#epoch) {
@@ -589,6 +594,7 @@ export class ContinuationCache {
       accountId,
       convId,
       contBytes: Buffer.from(contBytes),
+      wireEscapeMask: normalizeRobinWireEscapeMask(wireEscapeMask),
       createdAt: now,
       lastUsedAt: now,
       turns: 1,
