@@ -20,6 +20,12 @@ const TOOL_PROTOCOL_REASONS = new Set([
   'limit_exceeded',
   'invalid_syntax',
 ]);
+const NON_DEFAULT_READ_EXITS = new Set([
+  'complete_grace',
+  'suppressed_after_valid_call',
+  'suppressed_after_valid_text',
+  'deferred_tool_error',
+]);
 const phases = new Set([
   "auth",
   "upload",
@@ -124,6 +130,7 @@ export function safeNativeEvidence(value) {
     ...(nativeCompletenessState !== null ? { nativeCompletenessState } : {}),
     ...(toolProtocolReason ? { toolProtocolReason } : {}),
     ...(value.toolErrorEarlyStop === true ? { toolErrorEarlyStop: true } : {}),
+    ...(NON_DEFAULT_READ_EXITS.has(value.readExit) ? { readExit: value.readExit } : {}),
     ...(emptyResponseReason ? { emptyResponseReason } : {}),
     ...(nativeTextBytes !== null ? { nativeTextBytes } : {}),
     ...(nativeShareableTextBytes !== null ? { nativeShareableTextBytes } : {}),

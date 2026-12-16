@@ -731,6 +731,7 @@ export function createGateway({
     let deltaAttemptedOnLease = false;
     let prefixCacheHeader = null;
     let prefixCacheMissReason = null;
+    let prefixCacheWriteStatus = null;
     let prefixCacheActive = false;
     let cachePartition = "";
     let continuationPlan = null;
@@ -984,7 +985,7 @@ export function createGateway({
         });
         if (result.continuationHandle && nextPrefixHash && store.settings().prefixCacheEnabled === true) {
           if (winningUsedDelta && lease && !leaseSettled) {
-            lease.commit({
+            const committed = lease.commit({
               nextPrefixHash,
               nextContBytes: result.continuationHandle.bytes,
               nextConvId: result.continuationHandle.conversationId,
@@ -992,8 +993,9 @@ export function createGateway({
               savedWireBytes: winningSavedWireBytes,
             });
             leaseSettled = true;
+            prefixCacheWriteStatus = committed ? "committed" : "commit_rejected";
           } else if (winningShouldSeed && winningSeedGuard) {
-            continuationCache.commitSeed({
+            const seeded = continuationCache.commitSeed({
               owner,
               partition: cachePartition,
               accountId,
@@ -1003,11 +1005,22 @@ export function createGateway({
               wireEscapeMask: result.continuationHandle.wireEscapeMask ?? 0,
               guard: winningSeedGuard,
             });
+            prefixCacheWriteStatus = seeded ? "seeded" : "seed_rejected";
+          } else {
+            prefixCacheWriteStatus = "not_seed_eligible";
           }
-        } else if (lease && !leaseSettled) {
-          lease.invalidate();
-          leaseSettled = true;
+        } else {
+          if (continuationPlan?.eligible) {
+            prefixCacheWriteStatus = result.continuationSkipReason
+              || (!nextPrefixHash ? "no_next_hash" : store.settings().prefixCacheEnabled !== true ? "disabled" : "no_handle");
+          }
+          if (lease && !leaseSettled) {
+            lease.invalidate();
+            leaseSettled = true;
+          }
         }
+      } else if (prefixCacheActive && continuationPlan?.eligible) {
+        prefixCacheWriteStatus = controller.signal.aborted ? "aborted" : "incomplete";
       }
     } catch (error) {
       if (controller.signal.reason?.code === 'REQUEST_DEADLINE') {
@@ -1079,7 +1092,7 @@ export function createGateway({
           });
           if (nextPrefixHash) {
             if (winningUsedDelta && lease && !leaseSettled) {
-              lease.commit({
+              const committed = lease.commit({
                 nextPrefixHash,
                 nextContBytes: partial.continuationHandle.bytes,
                 nextConvId: partial.continuationHandle.conversationId,
@@ -1087,8 +1100,9 @@ export function createGateway({
                 savedWireBytes: winningSavedWireBytes,
               });
               leaseSettled = true;
+              prefixCacheWriteStatus = committed ? "cs1_committed" : "cs1_commit_rejected";
             } else if (winningShouldSeed && winningSeedGuard) {
-              continuationCache.commitSeed({
+              const seeded = continuationCache.commitSeed({
                 owner,
                 partition: cachePartition,
                 accountId,
@@ -1098,6 +1112,7 @@ export function createGateway({
                 wireEscapeMask: partial.continuationHandle.wireEscapeMask ?? 0,
                 guard: winningSeedGuard,
               });
+              prefixCacheWriteStatus = seeded ? "cs1_seeded" : "cs1_seed_rejected";
             }
           }
         }
@@ -1152,6 +1167,7 @@ export function createGateway({
         continued,
         ...(prefixCacheHeader ? { prefixCache: prefixCacheHeader } : {}),
         ...(prefixCacheHeader === "miss" && prefixCacheMissReason ? { prefixCacheMissReason } : {}),
+        ...(prefixCacheWriteStatus ? { prefixCacheWriteStatus } : {}),
         sessionSource: identity.source,
         providerAttempts,
         providerFailures,

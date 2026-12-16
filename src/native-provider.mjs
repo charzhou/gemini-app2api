@@ -1054,18 +1054,21 @@ export class NativeDirectProvider {
       if (body.response_format && !calls.length) {
         content = validateStructuredOutputText(content, body.response_format);
       }
-      const cleanWireComplete =
-        captureContinuation &&
-        readExit === 'wire_end' &&
-        !outputSuppressed &&
-        ended === true &&
-        modelComplete === true &&
-        httpStatus === 200 &&
-        (grpc === 0 || grpc === null || grpc === undefined) &&
-        !convIdConflict &&
-        capturedContinuation !== null &&
-        (!observed1003ConvId || observed1003ConvId === capturedContinuation.conversationId) &&
-        (!continuationRequest || (continuationVerified && continuationRequest.expectedConvId === capturedContinuation.conversationId));
+      // Both normal wire_end and post-complete grace exit (modelComplete=true, cs=2,
+      // upstream slow to send END_STREAM) carry a fully committed reply and 1014 handle.
+      const continuationSkipReason = !captureContinuation ? 'not_requested'
+        : outputSuppressed ? 'output_suppressed'
+        : !(readExit === 'wire_end' || readExit === 'complete_grace') ? 'read_exit_other'
+        : !ended ? 'not_ended'
+        : !modelComplete ? 'not_complete'
+        : httpStatus !== 200 ? 'http_status'
+        : !(grpc === 0 || grpc === null || grpc === undefined) ? 'grpc_status'
+        : convIdConflict ? 'conv_id_conflict'
+        : capturedContinuation === null ? 'no_1014_handle'
+        : (observed1003ConvId && observed1003ConvId !== capturedContinuation.conversationId) ? 'conv_id_mismatch'
+        : (continuationRequest && (!continuationVerified || continuationRequest.expectedConvId !== capturedContinuation.conversationId)) ? 'cont_unverified'
+        : null;
+      const cleanWireComplete = continuationSkipReason === null;
       const result = {
         ...identity,
         resolvedModeCategory: observedMode,
@@ -1076,6 +1079,7 @@ export class NativeDirectProvider {
         thinkingLevel: observedThinking,
         continued: Boolean(continuationRequest),
         ...(cleanWireComplete ? { continuationHandle: { conversationId: capturedContinuation.conversationId, bytes: Buffer.from(capturedContinuation.bytes), wireEscapeMask: nextContinuationEscapeMask } } : {}),
+        ...(captureContinuation && continuationSkipReason ? { continuationSkipReason } : {}),
       };
       const effort = body.reasoning_effort ?? body.reasoning?.effort;
       if (effort !== undefined) result.requestedReasoningEffort = effort;
@@ -1083,7 +1087,7 @@ export class NativeDirectProvider {
       if (quotaObservation) result.quotaObservation = { ...quotaObservation, observedModel: body.model };
       if (snapshotId !== null) { result.revisionCount = revisionCount; result.textSnapshotPolicy = 'same-id-whole-text-replacement'; }
       result.nativeEvidence = safeNativeEvidence({ phase: 'validate', upstreamHttpStatus: httpStatus, grpcStatus: grpc,
-        wireEnded: ended, modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
+        wireEnded: ended, modelCompleted: modelComplete, readExit, frameCount: frames, receivedBytes: received,
         observedMode, observedThinking, fallback: observedFallback, downgradeReason,
         nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
         nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
@@ -1157,7 +1161,7 @@ export class NativeDirectProvider {
         connectionEndObserved: transport.connectionEndObserved,
         streamCloseCode: transport.streamCloseCode,
         upstreamMessage: transport.grpcMessage,
-        wireEnded: transport.ended ?? ended, modelCompleted: modelComplete,
+        wireEnded: transport.ended ?? ended, modelCompleted: modelComplete, readExit,
         frameCount: frames, receivedBytes: transport.receivedBytes ?? received,
         observedMode, observedThinking,
         fallback: observedFallback, downgradeReason,

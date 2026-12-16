@@ -1906,3 +1906,91 @@ test("non-cs=1 failures (NATIVE_STREAM_RESET, convIdConflict, parallel_tool_call
   assert.equal(s3.headers.get("x-gemini-prefix-cache"), "miss");
   await s3.text();
 });
+
+test("postCompleteGraceMs (readExit=complete_grace) seeds and commits continuation handle and records safe readExit/prefixCacheWriteStatus telemetry", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+  f.app.provider.postCompleteGraceMs = 40;
+
+  let turnNum = 0;
+  const seenCont = [];
+  f.app.provider.openTurn = (_token, opts) => {
+    turnNum++;
+    const n = turnNum;
+    seenCont.push(Buffer.isBuffer(opts.continuation));
+    let releaseStall = null;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "headers", httpStatus: 200 };
+          yield { type: "frame", bytes: contFrame("c_grace_1", `tok_${n}`) };
+          if (n === 1) {
+            // completed: true (cs=2) without END_STREAM -> completes cleanly via postCompleteGraceMs
+            yield { type: "frame", bytes: responseFrame("Complete grace seed reply.", { convId: "c_grace_1", completed: true }) };
+            await new Promise((resolve) => { releaseStall = resolve; });
+            return;
+          }
+          if (n === 2) {
+            // Delta turn ALSO completes via postCompleteGraceMs -> commits lease!
+            yield { type: "frame", bytes: responseFrame("Complete grace delta reply.", { convId: "c_grace_1", completed: true }) };
+            await new Promise((resolve) => { releaseStall = resolve; });
+            return;
+          }
+          yield { type: "frame", bytes: responseFrame("Turn 3 wire_end hit.", { convId: "c_grace_1", completed: true }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() { releaseStall?.(); },
+    };
+  };
+
+  // Turn 1: complete_grace -> seeds!
+  const r1 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: { contents: [{ role: "user", parts: [{ text: "Large grace prompt" }] }] },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  await r1.text();
+  assert.equal(f.app.overview().prefixCache.entries, 1);
+  assert.equal(f.app.overview().requests[0].nativeEvidence.readExit, "complete_grace");
+  assert.equal(f.app.overview().requests[0].prefixCacheWriteStatus, "seeded");
+
+  // Turn 2: delta HIT + complete_grace -> commits!
+  const r2 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      contents: [
+        { role: "user", parts: [{ text: "Large grace prompt" }] },
+        { role: "model", parts: [{ text: "Complete grace seed reply." }] },
+        { role: "user", parts: [{ text: "Turn 2 follow-up" }] },
+      ],
+    },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  await r2.text();
+  assert.equal(f.app.overview().requests[0].nativeEvidence.readExit, "complete_grace");
+  assert.equal(f.app.overview().requests[0].prefixCacheWriteStatus, "committed");
+
+  // Turn 3: delta HIT + wire_end!
+  const r3 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      contents: [
+        { role: "user", parts: [{ text: "Large grace prompt" }] },
+        { role: "model", parts: [{ text: "Complete grace seed reply." }] },
+        { role: "user", parts: [{ text: "Turn 2 follow-up" }] },
+        { role: "model", parts: [{ text: "Complete grace delta reply." }] },
+        { role: "user", parts: [{ text: "Turn 3 follow-up" }] },
+      ],
+    },
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
+  await r3.text();
+  assert.equal(f.app.overview().requests[0].nativeEvidence.readExit, undefined);
+  assert.equal(f.app.overview().requests[0].prefixCacheWriteStatus, "committed");
+  assert.deepEqual(seenCont, [false, true, true]);
+});
