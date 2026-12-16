@@ -647,6 +647,39 @@ export class ContinuationCache {
     return removed;
   }
 
+  reconfigure({
+    maxEntries,
+    maxEntriesPerOwner,
+    idleTtlMs,
+    maxAgeMs,
+    maxTurnsPerConversation,
+  } = {}) {
+    if (Number.isSafeInteger(maxEntries) && maxEntries >= 1) {
+      this.maxEntries = maxEntries;
+    }
+    if (Number.isSafeInteger(maxEntriesPerOwner) && maxEntriesPerOwner >= 1) {
+      this.maxEntriesPerOwner = maxEntriesPerOwner;
+    }
+    if (Number.isSafeInteger(idleTtlMs) && idleTtlMs >= 1) {
+      this.idleTtlMs = idleTtlMs;
+    }
+    if (Number.isSafeInteger(maxAgeMs) && maxAgeMs >= 1) {
+      this.maxAgeMs = maxAgeMs;
+    }
+    if (Number.isSafeInteger(maxTurnsPerConversation) && maxTurnsPerConversation >= 1) {
+      this.maxTurnsPerConversation = maxTurnsPerConversation;
+    }
+    this.#purgeExpired(this.now());
+    for (const owner of [...this.#ownerCounts.keys()]) {
+      while ((this.#ownerCounts.get(owner) ?? 0) > this.maxEntriesPerOwner) {
+        if (!this.#evictOldest(owner)) break;
+      }
+    }
+    while (this.#byKey.size > this.maxEntries) {
+      if (!this.#evictOldest(null)) break;
+    }
+  }
+
   clear() {
     this.#epoch++;
     for (const entry of this.#byKey.values()) entry.alive = false;

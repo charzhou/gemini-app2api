@@ -6,6 +6,11 @@ import {
   validateSettings,
   parseNativeYoutubeEnv,
   parsePrefixCacheEnv,
+  parsePrefixCacheIdleTtlMsEnv,
+  parsePrefixCacheMaxAgeMsEnv,
+  parsePrefixCacheMaxTurnsEnv,
+  parsePrefixCacheMaxEntriesEnv,
+  parsePrefixCacheMaxEntriesPerOwnerEnv,
   parseQueueWaitMsEnv,
   parseQueueMaxPendingEnv,
   parseDowngradeBackoffRetriesEnv,
@@ -44,12 +49,22 @@ try {
   loadLocalEnvironment();
   const nativeYoutubeDefault = parseNativeYoutubeEnv(process.env.GATEWAY_NATIVE_YOUTUBE);
   const prefixCacheDefault = parsePrefixCacheEnv(process.env.GATEWAY_PREFIX_CACHE);
+  const prefixCacheIdleTtlMsDefault = parsePrefixCacheIdleTtlMsEnv(process.env.GATEWAY_PREFIX_CACHE_IDLE_TTL_MS);
+  const prefixCacheMaxAgeMsDefault = parsePrefixCacheMaxAgeMsEnv(process.env.GATEWAY_PREFIX_CACHE_MAX_AGE_MS);
+  const prefixCacheMaxTurnsDefault = parsePrefixCacheMaxTurnsEnv(process.env.GATEWAY_PREFIX_CACHE_MAX_TURNS);
+  const prefixCacheMaxEntriesDefault = parsePrefixCacheMaxEntriesEnv(process.env.GATEWAY_PREFIX_CACHE_MAX_ENTRIES);
+  const prefixCacheMaxEntriesPerOwnerDefault = parsePrefixCacheMaxEntriesPerOwnerEnv(process.env.GATEWAY_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER);
   const queueWaitMsDefault = parseQueueWaitMsEnv(process.env.GATEWAY_QUEUE_WAIT_MS);
   const queueMaxPendingDefault = parseQueueMaxPendingEnv(process.env.GATEWAY_QUEUE_MAX_PENDING);
   const downgradeBackoffRetriesDefault = parseDowngradeBackoffRetriesEnv(process.env.GATEWAY_DOWNGRADE_BACKOFF_RETRIES);
   store = new StateStore({
     nativeYoutubeDefault,
     prefixCacheDefault,
+    prefixCacheIdleTtlMsDefault,
+    prefixCacheMaxAgeMsDefault,
+    prefixCacheMaxTurnsDefault,
+    prefixCacheMaxEntriesDefault,
+    prefixCacheMaxEntriesPerOwnerDefault,
     queueWaitMsDefault,
     queueMaxPendingDefault,
     downgradeBackoffRetriesDefault,

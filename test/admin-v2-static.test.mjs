@@ -11,11 +11,18 @@ const css = await readFile(new URL('styles.css', root), 'utf8');
 // Test the actual browser functions without a server, credentials, accounts or network.
 function fixture(demo = false, fetchImpl = () => { throw Error('Unexpected network'); }, { clipboard, ClipboardItem } = {}) {
   const createdTexts = [];
+  const nodesById = new Map();
   class StubNode {
-    constructor(id = '') { this.id = id; this.dataset = {}; this.style = {}; this.open = false; this.hidden = false; this.inert = false; this.children = []; }
-    addEventListener() {}
-    setAttribute() {}
-    removeAttribute() {}
+    constructor(id = '', tag = '') {
+      this.id = id; this.tag = tag; this.className = ''; this.attributes = {}; this.listeners = {}; this.validationMessage = '';
+      this.dataset = {}; this.style = {}; this.open = false; this.hidden = false; this.inert = false; this.children = [];
+    }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    dispatchEvent(type, event = {}) { for (const fn of this.listeners[type] || []) fn({ target: this, currentTarget: this, preventDefault() {}, ...event }); }
+    setAttribute(name, value) { this.attributes[name] = value; if (name === 'id') { this.id = String(value); nodesById.set(this.id, this); } }
+    removeAttribute(name) { delete this.attributes[name]; }
+    setCustomValidity(message) { this.validationMessage = String(message ?? ''); }
+    checkValidity() { return !this.validationMessage; }
     append(...nodes) { this.children.push(...nodes); }
     replaceChildren(...nodes) { this.children = [...nodes]; }
     showModal() { this.open = true; }
@@ -26,7 +33,6 @@ function fixture(demo = false, fetchImpl = () => { throw Error('Unexpected netwo
     getClientRects() { return []; }
     scrollIntoView() {}
   }
-  const nodesById = new Map();
   const sandbox = {
     URL, URLSearchParams, Intl, Date, Number, Object, Array, JSON, String, Boolean, Blob,
     ...(ClipboardItem ? { ClipboardItem } : {}),
@@ -35,11 +41,11 @@ function fixture(demo = false, fetchImpl = () => { throw Error('Unexpected netwo
     navigator: clipboard ? { clipboard } : {},
     location: { search: demo ? '?demo=1' : '', hash: '', href: `http://fixture.invalid/admin/${demo ? '?demo=1' : ''}`, origin: 'http://fixture.invalid', protocol: 'http:' },
     history: { replaceState(_state, _title, url) { const parsed = new URL(url, sandbox.location.href); sandbox.location.href = parsed.href; sandbox.location.search = parsed.search; sandbox.location.hash = parsed.hash; } },
-    document: { hidden: false, activeElement: null, documentElement: { dataset: {} }, addEventListener() {}, getElementById: id => { if (!nodesById.has(id)) nodesById.set(id, new StubNode(id)); return nodesById.get(id); }, querySelector: () => null, querySelectorAll: () => [], createElement: () => new StubNode(), createElementNS: () => new StubNode(), createTextNode: text => { const s = String(text); createdTexts.push(s); return s; } },
+    document: { hidden: false, activeElement: null, documentElement: { dataset: {} }, addEventListener() {}, getElementById: id => { if (!nodesById.has(id)) nodesById.set(id, new StubNode(id)); return nodesById.get(id); }, querySelector: () => null, querySelectorAll: () => [], createElement: tag => new StubNode('', tag), createElementNS: (_ns, tag) => new StubNode('', tag), createTextNode: text => { const s = String(text); createdTexts.push(s); return s; } },
     window: { addEventListener() {} }, localStorage: { getItem: () => null, setItem() {} }, fetch: fetchImpl,
   };
   const context = vm.createContext(sandbox);
-  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
+  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, compactDuration, settingsPage, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
   return { ...sandbox.subject, nodesById, createdTexts, location: sandbox.location };
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -248,6 +254,10 @@ test('human-readable units never replace or round the original millisecond value
   const f = fixture();
   assert.match(f.readableMilliseconds(92000), /^92000 ms = 92 s/);
   assert.match(f.readableMilliseconds(1234), /^1234 ms = 1\.234 s/);
+  assert.equal(f.readableMilliseconds(14400000), '14400000 ms = 14400 s = 240 min = 4 h');
+  assert.equal(f.readableMilliseconds(43200000), '43200000 ms = 43200 s = 720 min = 12 h');
+  assert.equal(f.readableMilliseconds(604800000), '604800000 ms = 604800 s = 10080 min = 168 h = 7 d');
+  assert.equal(f.readableMilliseconds(2592000000), '2592000000 ms = 2592000 s = 43200 min = 720 h = 30 d');
   assert.equal(f.readableMilliseconds(''), 'Enter whole milliseconds.');
 });
 
@@ -914,6 +924,11 @@ test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP
   assert.ok(f.editableSettings.includes('queueMaxPending'));
   assert.ok(f.editableSettings.includes('downgradeBackoffRetries'));
   assert.ok(f.editableSettings.includes('prefixCacheEnabled'));
+  assert.ok(f.editableSettings.includes('prefixCacheIdleTtlMs'));
+  assert.ok(f.editableSettings.includes('prefixCacheMaxAgeMs'));
+  assert.ok(f.editableSettings.includes('prefixCacheMaxTurns'));
+  assert.ok(f.editableSettings.includes('prefixCacheMaxEntries'));
+  assert.ok(f.editableSettings.includes('prefixCacheMaxEntriesPerOwner'));
   assert.equal(f.makeDemo().settings.mcpEnabled, true);
   assert.equal(f.makeDemo().settings.nativeYoutubeEnabled, false);
   assert.equal(f.makeDemo().settings.maxRequestImages, 24);
@@ -921,6 +936,11 @@ test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP
   assert.equal(f.makeDemo().settings.queueMaxPending, 16);
   assert.equal(f.makeDemo().settings.downgradeBackoffRetries, 0);
   assert.equal(f.makeDemo().settings.prefixCacheEnabled, false);
+  assert.equal(f.makeDemo().settings.prefixCacheIdleTtlMs, 14400000);
+  assert.equal(f.makeDemo().settings.prefixCacheMaxAgeMs, 43200000);
+  assert.equal(f.makeDemo().settings.prefixCacheMaxTurns, 512);
+  assert.equal(f.makeDemo().settings.prefixCacheMaxEntries, 128);
+  assert.equal(f.makeDemo().settings.prefixCacheMaxEntriesPerOwner, 32);
   assert.match(source, /Object\.keys\(S\.draft\)\.filter\(key => editableSettings\.includes\(key\)/);
   assert.match(source, /const updated = await api\('\/settings'/);
   assert.match(source, /id: 'native-youtube-risk'/);
@@ -1097,4 +1117,144 @@ test('admin-v2 allows sanitized templated Gemini GenAI paths, redacts raw key qu
   assert.match(gJs, /@google\/genai/);
   assert.match(gJs, /baseUrl: "http:\/\/fixture\.invalid"/);
   assert.match(gJs, /model: "gemini-neon"/);
+});
+
+test('prefix cache settings expose all 5 numeric limits, live ms conversions, runtime facts summary, and linked cross-field validation', () => {
+  const f = fixture(true);
+  const demoOverview = f.makeDemo();
+  f.S.overview = demoOverview;
+  f.S.settings = { ...demoOverview.settings };
+  f.S.draft = null;
+
+  const collectText = node => {
+    if (typeof node === 'string') return node;
+    if (!node || !Array.isArray(node.children)) return '';
+    return node.children.map(collectText).join('');
+  };
+  const findNodes = (node, pred, acc = []) => {
+    if (!node || typeof node !== 'object') return acc;
+    if (pred(node)) acc.push(node);
+    for (const child of node.children || []) findNodes(child, pred, acc);
+    return acc;
+  };
+  const setInput = (id, value) => {
+    const node = f.nodesById.get(id);
+    assert.ok(node, `missing input #${id}`);
+    node.value = String(value);
+    node.dispatchEvent('input', { target: node });
+    return node;
+  };
+
+  // Render settings page and verify all 5 numeric fields live inside the Prefix cache fieldset form-grid
+  const tree = f.settingsPage();
+  const fieldsets = tree.flatMap(n => findNodes(n, el => el.tag === 'fieldset'));
+  const pcFieldset = fieldsets.find(fs => findNodes(fs, el => el.id === 'setting-prefixCacheEnabled').length > 0);
+  assert.ok(pcFieldset, 'Prefix cache fieldset should exist');
+  const grids = findNodes(pcFieldset, el => el.className === 'form-grid');
+  assert.equal(grids.length, 1, 'Prefix cache fieldset should render a single .form-grid for numeric limits');
+
+  const expectedFields = [
+    ['prefixCacheIdleTtlMs', '60000', '604800000', 14400000],
+    ['prefixCacheMaxAgeMs', '60000', '2592000000', 43200000],
+    ['prefixCacheMaxTurns', '1', '4096', 512],
+    ['prefixCacheMaxEntries', '1', '4096', 128],
+    ['prefixCacheMaxEntriesPerOwner', '1', '1024', 32],
+  ];
+  for (const [key, min, max, defVal] of expectedFields) {
+    const input = f.nodesById.get(`setting-${key}`);
+    assert.ok(input, `expected #setting-${key}`);
+    assert.ok(findNodes(grids[0], el => el === input).length === 1, `#setting-${key} must be inside Prefix cache .form-grid`);
+    assert.equal(input.attributes.type, 'number');
+    assert.equal(input.attributes.min, min);
+    assert.equal(input.attributes.max, max);
+    assert.equal(input.attributes.step, '1');
+    assert.equal(input.value, defVal);
+    assert.equal(input.validationMessage, '');
+  }
+
+  // Verify initial and live ms conversion displays
+  const idleConv = f.nodesById.get('conversion-prefixCacheIdleTtlMs');
+  const maxAgeConv = f.nodesById.get('conversion-prefixCacheMaxAgeMs');
+  assert.equal(collectText(idleConv), '14400000 ms = 14400 s = 240 min = 4 h');
+  assert.equal(collectText(maxAgeConv), '43200000 ms = 43200 s = 720 min = 12 h');
+
+  // Linked cross-field validation: idleTtlMs <= maxAgeMs
+  const idleInput = f.nodesById.get('setting-prefixCacheIdleTtlMs');
+  const maxAgeInput = f.nodesById.get('setting-prefixCacheMaxAgeMs');
+  setInput('setting-prefixCacheIdleTtlMs', 50000000);
+  assert.ok(idleInput.validationMessage.length > 0, 'idle > maxAge sets customValidity on idle input');
+  assert.ok(maxAgeInput.validationMessage.length > 0, 'idle > maxAge sets customValidity on maxAge input');
+  assert.equal(idleConv.textContent, '50000000 ms = 50000 s = 833.3333333333334 min = 13.89 h');
+
+  // Fixing maxAgeMs immediately clears BOTH inputs
+  setInput('setting-prefixCacheMaxAgeMs', 86400000);
+  assert.equal(idleInput.validationMessage, '', 'raising maxAge clears idle input validity');
+  assert.equal(maxAgeInput.validationMessage, '', 'raising maxAge clears maxAge input validity');
+  assert.equal(maxAgeConv.textContent, '86400000 ms = 86400 s = 1440 min = 24 h = 1 d');
+
+  // Lowering maxAgeMs below idleTtlMs flags BOTH, then lowering idleTtlMs clears BOTH
+  setInput('setting-prefixCacheMaxAgeMs', 10000000);
+  assert.ok(idleInput.validationMessage.length > 0);
+  assert.ok(maxAgeInput.validationMessage.length > 0);
+  setInput('setting-prefixCacheIdleTtlMs', 10000000);
+  assert.equal(idleInput.validationMessage, '');
+  assert.equal(maxAgeInput.validationMessage, '');
+
+  // Linked cross-field validation: maxEntriesPerOwner <= maxEntries
+  const maxEntriesInput = f.nodesById.get('setting-prefixCacheMaxEntries');
+  const perOwnerInput = f.nodesById.get('setting-prefixCacheMaxEntriesPerOwner');
+  setInput('setting-prefixCacheMaxEntriesPerOwner', 256);
+  assert.ok(perOwnerInput.validationMessage.length > 0, 'perOwner > maxEntries sets customValidity on perOwner');
+  assert.ok(maxEntriesInput.validationMessage.length > 0, 'perOwner > maxEntries sets customValidity on maxEntries');
+
+  // Fixing maxEntries clears BOTH
+  setInput('setting-prefixCacheMaxEntries', 256);
+  assert.equal(perOwnerInput.validationMessage, '');
+  assert.equal(maxEntriesInput.validationMessage, '');
+
+  // Lowering maxEntries below perOwner flags BOTH, reverting perOwner to saved value (32) clears BOTH
+  setInput('setting-prefixCacheMaxEntries', 64);
+  assert.ok(perOwnerInput.validationMessage.length > 0);
+  assert.ok(maxEntriesInput.validationMessage.length > 0);
+  setInput('setting-prefixCacheMaxEntriesPerOwner', 32);
+  assert.equal(perOwnerInput.validationMessage, '');
+  assert.equal(maxEntriesInput.validationMessage, '');
+
+  // Retained invalid draft immediately flags both inputs on re-render
+  f.S.draft = { prefixCacheIdleTtlMs: 60000000, prefixCacheMaxEntriesPerOwner: 200 };
+  f.settingsPage();
+  assert.ok(f.nodesById.get('setting-prefixCacheIdleTtlMs').validationMessage.length > 0);
+  assert.ok(f.nodesById.get('setting-prefixCacheMaxAgeMs').validationMessage.length > 0);
+  assert.ok(f.nodesById.get('setting-prefixCacheMaxEntriesPerOwner').validationMessage.length > 0);
+  assert.ok(f.nodesById.get('setting-prefixCacheMaxEntries').validationMessage.length > 0);
+
+  // Runtime facts summary when disabled vs enabled (with default and custom limits)
+  f.S.draft = null;
+  f.S.lang = 'en';
+  f.S.settings = { ...demoOverview.settings, prefixCacheEnabled: false };
+  const disabledTree = f.settingsPage();
+  assert.equal(findNodes(disabledTree[1], el => el.id === 'runtime-prefix-cache-fact').length, 0);
+
+  f.S.settings = { ...demoOverview.settings, prefixCacheEnabled: true };
+  f.settingsPage();
+  const enabledFact = collectText(f.nodesById.get('runtime-prefix-cache-fact'));
+  assert.equal(enabledFact, 'Enabled · idle 4h · maxAge 12h · 512 turns · 128/32 entries');
+
+  f.S.settings = {
+    ...demoOverview.settings,
+    prefixCacheEnabled: true,
+    prefixCacheIdleTtlMs: 7200000,
+    prefixCacheMaxAgeMs: 604800000,
+    prefixCacheMaxTurns: 256,
+    prefixCacheMaxEntries: 512,
+    prefixCacheMaxEntriesPerOwner: 64,
+  };
+  for (const [lang, expectedPrefix] of [['en', 'Enabled'], ['zh-HK', '已啟用'], ['zh-CN', '已启用']]) {
+    f.S.lang = lang;
+    f.settingsPage();
+    assert.equal(
+      collectText(f.nodesById.get('runtime-prefix-cache-fact')),
+      `${expectedPrefix} · idle 2h · maxAge 7d · 256 turns · 512/64 entries`,
+    );
+  }
 });

@@ -3,8 +3,21 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { fixture } from "./gateway-fixture.mjs";
-import { StateStore, parsePrefixCacheEnv } from "../src/gateway/state.mjs";
+import {
+  StateStore,
+  defaults,
+  validateSettings,
+  parsePrefixCacheEnv,
+  parsePrefixCacheIdleTtlMsEnv,
+  parsePrefixCacheMaxAgeMsEnv,
+  parsePrefixCacheMaxTurnsEnv,
+  parsePrefixCacheMaxEntriesEnv,
+  parsePrefixCacheMaxEntriesPerOwnerEnv,
+} from "../src/gateway/state.mjs";
+import { createGateway } from "../src/gateway/app.mjs";
 import { ContinuationCache, buildContinuationPlan } from "../src/gateway/continuation-cache.mjs";
 import { lengthDelimited as m, varintField as v } from "../native-wire/protobuf.mjs";
 
@@ -1994,4 +2007,708 @@ test("postCompleteGraceMs (readExit=complete_grace) seeds and commits continuati
   assert.equal(f.app.overview().requests[0].nativeEvidence.readExit, undefined);
   assert.equal(f.app.overview().requests[0].prefixCacheWriteStatus, "committed");
   assert.deepEqual(seenCont, [false, true, true]);
+});
+
+test("prefix-cache limit env parsers enforce exact inclusive ranges and fault codes", () => {
+  const cases = [
+    [parsePrefixCacheIdleTtlMsEnv, 60000, 604800000, 14400000, "INVALID_PREFIX_CACHE_IDLE_TTL_MS"],
+    [parsePrefixCacheMaxAgeMsEnv, 60000, 2592000000, 43200000, "INVALID_PREFIX_CACHE_MAX_AGE_MS"],
+    [parsePrefixCacheMaxTurnsEnv, 1, 4096, 512, "INVALID_PREFIX_CACHE_MAX_TURNS"],
+    [parsePrefixCacheMaxEntriesEnv, 1, 4096, 128, "INVALID_PREFIX_CACHE_MAX_ENTRIES"],
+    [parsePrefixCacheMaxEntriesPerOwnerEnv, 1, 1024, 32, "INVALID_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER"],
+  ];
+  for (const [parser, min, max, mid, code] of cases) {
+    assert.equal(parser(undefined), undefined);
+    assert.equal(parser(""), undefined);
+    assert.equal(parser(String(min)), min);
+    assert.equal(parser(String(max)), max);
+    assert.equal(parser(String(mid)), mid);
+    for (const bad of [
+      String(min - 1),
+      String(max + 1),
+      "-1",
+      "1.5",
+      "1e5",
+      ` ${min} `,
+      "abc",
+      "99999999999999999999999",
+    ]) {
+      assert.throws(() => parser(bad), { code }, `${code} should reject ${JSON.stringify(bad)}`);
+    }
+  }
+});
+
+test("StateStore & gateway-server enforce prefix-cache env/state precedence, legacy state compatibility, and cross-field startup validation", async (t) => {
+  const mkDir = () => {
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "g2a-pc-cfg-"));
+    fs.chmodSync(dir, 0o700);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+
+  // 1) Defaults and omitted keys in fresh state.json
+  const dir1 = mkDir();
+  const sDefault = new StateStore({ directory: dir1 });
+  assert.equal(sDefault.settings().prefixCacheIdleTtlMs, 14400000);
+  assert.equal(sDefault.settings().prefixCacheMaxAgeMs, 43200000);
+  assert.equal(sDefault.settings().prefixCacheMaxTurns, 512);
+  assert.equal(sDefault.settings().prefixCacheMaxEntries, 128);
+  assert.equal(sDefault.settings().prefixCacheMaxEntriesPerOwner, 32);
+  for (const key of [
+    "prefixCacheIdleTtlMs",
+    "prefixCacheMaxAgeMs",
+    "prefixCacheMaxTurns",
+    "prefixCacheMaxEntries",
+    "prefixCacheMaxEntriesPerOwner",
+  ]) {
+    assert.equal(Object.hasOwn(sDefault.data.settings, key), false, `fresh state must omit ${key}`);
+  }
+
+  // 2) Live env defaults take precedence over built-in defaults without mutating disk,
+  //    and saved state.json overrides take precedence over env defaults.
+  const sEnv1 = new StateStore({
+    directory: dir1,
+    prefixCacheIdleTtlMsDefault: 600000,
+    prefixCacheMaxAgeMsDefault: 3600000,
+    prefixCacheMaxTurnsDefault: 64,
+    prefixCacheMaxEntriesDefault: 48,
+    prefixCacheMaxEntriesPerOwnerDefault: 12,
+  });
+  assert.equal(sEnv1.settings().prefixCacheIdleTtlMs, 600000);
+  assert.equal(sEnv1.settings().prefixCacheMaxAgeMs, 3600000);
+  assert.equal(sEnv1.settings().prefixCacheMaxTurns, 64);
+  assert.equal(sEnv1.settings().prefixCacheMaxEntries, 48);
+  assert.equal(sEnv1.settings().prefixCacheMaxEntriesPerOwner, 12);
+  const rawDisk = JSON.parse(fs.readFileSync(path.join(dir1, "state.json"), "utf8"));
+  assert.equal(Object.hasOwn(rawDisk.settings, "prefixCacheIdleTtlMs"), false);
+  assert.equal(Object.hasOwn(rawDisk.settings, "prefixCacheMaxEntries"), false);
+
+  // Changing env defaults before any persisted override immediately updates effective settings.
+  const sEnv2 = new StateStore({
+    directory: dir1,
+    prefixCacheIdleTtlMsDefault: 900000,
+    prefixCacheMaxAgeMsDefault: 7200000,
+    prefixCacheMaxTurnsDefault: 96,
+    prefixCacheMaxEntriesDefault: 64,
+    prefixCacheMaxEntriesPerOwnerDefault: 16,
+  });
+  assert.equal(sEnv2.settings().prefixCacheIdleTtlMs, 900000);
+  assert.equal(sEnv2.settings().prefixCacheMaxEntries, 64);
+
+  // Persisted updateSettings override wins over env defaults on subsequent reload.
+  sEnv2.updateSettings({
+    prefixCacheIdleTtlMs: 300000,
+    prefixCacheMaxEntries: 40,
+    prefixCacheMaxEntriesPerOwner: 10,
+  });
+  const sReloaded = new StateStore({
+    directory: dir1,
+    prefixCacheIdleTtlMsDefault: 900000,
+    prefixCacheMaxAgeMsDefault: 7200000,
+    prefixCacheMaxTurnsDefault: 96,
+    prefixCacheMaxEntriesDefault: 64,
+    prefixCacheMaxEntriesPerOwnerDefault: 16,
+  });
+  assert.equal(sReloaded.settings().prefixCacheIdleTtlMs, 300000);
+  assert.equal(sReloaded.settings().prefixCacheMaxAgeMs, 7200000);
+  assert.equal(sReloaded.settings().prefixCacheMaxTurns, 96);
+  assert.equal(sReloaded.settings().prefixCacheMaxEntries, 40);
+  assert.equal(sReloaded.settings().prefixCacheMaxEntriesPerOwner, 10);
+
+  // 3) Legacy state.json without the 5 prefixCache* keys loads cleanly and inherits env -> default.
+  const dirLegacy = mkDir();
+  fs.writeFileSync(
+    path.join(dirLegacy, "state.json"),
+    JSON.stringify({
+      version: 1,
+      admin: null,
+      settings: { host: "127.0.0.1", port: 18989, timeoutMs: 180000 },
+      accounts: [],
+      keys: [],
+      profile: null,
+    }),
+    { mode: 0o600 },
+  );
+  const sLegacy = new StateStore({
+    directory: dirLegacy,
+    prefixCacheIdleTtlMsDefault: 120000,
+    prefixCacheMaxTurnsDefault: 42,
+  });
+  assert.equal(sLegacy.settings().prefixCacheIdleTtlMs, 120000);
+  assert.equal(sLegacy.settings().prefixCacheMaxAgeMs, 43200000);
+  assert.equal(sLegacy.settings().prefixCacheMaxTurns, 42);
+  assert.equal(sLegacy.settings().prefixCacheMaxEntries, 128);
+  assert.equal(sLegacy.settings().prefixCacheMaxEntriesPerOwner, 32);
+
+  // 4) Single-side updateSettings() paired with env defaults persists self-consistent state.json
+  //    across all 4 directions so CLI/no-env reloads (createIfMissing: false) succeed, while
+  //    non-conflicting single-side updates keep omitting the untouched key.
+  for (const [envOpts, patch, expectedPair] of [
+    [
+      { prefixCacheIdleTtlMsDefault: 1800000 },
+      { prefixCacheMaxAgeMs: 3600000 },
+      { prefixCacheIdleTtlMs: 1800000, prefixCacheMaxAgeMs: 3600000 },
+    ],
+    [
+      { prefixCacheMaxAgeMsDefault: 172800000 },
+      { prefixCacheIdleTtlMs: 86400000 },
+      { prefixCacheIdleTtlMs: 86400000, prefixCacheMaxAgeMs: 172800000 },
+    ],
+    [
+      { prefixCacheMaxEntriesPerOwnerDefault: 8 },
+      { prefixCacheMaxEntries: 16 },
+      { prefixCacheMaxEntriesPerOwner: 8, prefixCacheMaxEntries: 16 },
+    ],
+    [
+      { prefixCacheMaxEntriesDefault: 256 },
+      { prefixCacheMaxEntriesPerOwner: 160 },
+      { prefixCacheMaxEntriesPerOwner: 160, prefixCacheMaxEntries: 256 },
+    ],
+  ]) {
+    const d = mkDir();
+    const s = new StateStore({ directory: d, ...envOpts });
+    s.updateSettings(patch);
+    const sWithEnv = new StateStore({ directory: d, ...envOpts });
+    const sNoEnvCli = new StateStore({ directory: d, createIfMissing: false });
+    for (const [k, v] of Object.entries(expectedPair)) {
+      assert.equal(sWithEnv.settings()[k], v);
+      assert.equal(sNoEnvCli.settings()[k], v);
+      assert.equal(Object.hasOwn(sNoEnvCli.data.settings, k), true);
+    }
+  }
+  // Non-conflicting single-side updates must still omit the untouched key so live env defaults apply.
+  {
+    const d = mkDir();
+    const s = new StateStore({
+      directory: d,
+      prefixCacheIdleTtlMsDefault: 1800000,
+      prefixCacheMaxEntriesDefault: 256,
+    });
+    s.updateSettings({ prefixCacheMaxAgeMs: 86400000, prefixCacheMaxEntriesPerOwner: 64 });
+    assert.equal(Object.hasOwn(s.data.settings, "prefixCacheIdleTtlMs"), false);
+    assert.equal(Object.hasOwn(s.data.settings, "prefixCacheMaxEntries"), false);
+    const sNoEnv = new StateStore({ directory: d, createIfMissing: false });
+    assert.equal(sNoEnv.settings().prefixCacheIdleTtlMs, 14400000);
+    assert.equal(sNoEnv.settings().prefixCacheMaxAgeMs, 86400000);
+    assert.equal(sNoEnv.settings().prefixCacheMaxEntries, 128);
+    assert.equal(sNoEnv.settings().prefixCacheMaxEntriesPerOwner, 64);
+  }
+
+  // 4b) Fresh empty directory rejects single-side env default conflicting with built-in defaults
+  //     in StateStore constructor without writing state.json.
+  for (const invalidSingleEnv of [
+    { prefixCacheIdleTtlMsDefault: 86400000 },
+    { prefixCacheMaxAgeMsDefault: 3600000 },
+    { prefixCacheMaxEntriesDefault: 16 },
+    { prefixCacheMaxEntriesPerOwnerDefault: 200 },
+  ]) {
+    const emptyDir = mkDir();
+    assert.throws(() => new StateStore({ directory: emptyDir, ...invalidSingleEnv }), {
+      code: "INVALID_SETTINGS",
+    });
+    assert.equal(fs.existsSync(path.join(emptyDir, "state.json")), false);
+  }
+
+  // 4c) Existing state.json with raised prefixCacheMaxAgeMs allows higher GATEWAY_PREFIX_CACHE_IDLE_TTL_MS
+  //     even when GATEWAY_PREFIX_CACHE_MAX_AGE_MS is unset.
+  const dirHighMaxAge = mkDir();
+  const sSeedMaxAge = new StateStore({ directory: dirHighMaxAge });
+  sSeedMaxAge.updateSettings({ prefixCacheMaxAgeMs: 172800000 });
+  const sHighIdle = new StateStore({
+    directory: dirHighMaxAge,
+    prefixCacheIdleTtlMsDefault: 86400000,
+  });
+  assert.equal(sHighIdle.settings().prefixCacheIdleTtlMs, 86400000);
+  assert.equal(sHighIdle.settings().prefixCacheMaxAgeMs, 172800000);
+
+  // 5) StateStore constructor validation: out-of-range + conflicting env pairs + equality boundary.
+  assert.throws(() => new StateStore({ directory: mkDir(), prefixCacheIdleTtlMsDefault: 59999 }), {
+    code: "INVALID_PREFIX_CACHE_IDLE_TTL_MS",
+  });
+  assert.throws(() => new StateStore({ directory: mkDir(), prefixCacheMaxAgeMsDefault: 2592000001 }), {
+    code: "INVALID_PREFIX_CACHE_MAX_AGE_MS",
+  });
+  assert.throws(() => new StateStore({ directory: mkDir(), prefixCacheMaxTurnsDefault: 0 }), {
+    code: "INVALID_PREFIX_CACHE_MAX_TURNS",
+  });
+  assert.throws(() => new StateStore({ directory: mkDir(), prefixCacheMaxEntriesDefault: 4097 }), {
+    code: "INVALID_PREFIX_CACHE_MAX_ENTRIES",
+  });
+  assert.throws(() => new StateStore({ directory: mkDir(), prefixCacheMaxEntriesPerOwnerDefault: 1025 }), {
+    code: "INVALID_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER",
+  });
+  assert.throws(
+    () =>
+      new StateStore({
+        directory: mkDir(),
+        prefixCacheIdleTtlMsDefault: 7200000,
+        prefixCacheMaxAgeMsDefault: 3600000,
+      }),
+    { code: "INVALID_PREFIX_CACHE_IDLE_TTL_MS" },
+  );
+  assert.throws(
+    () =>
+      new StateStore({
+        directory: mkDir(),
+        prefixCacheMaxEntriesPerOwnerDefault: 64,
+        prefixCacheMaxEntriesDefault: 32,
+      }),
+    { code: "INVALID_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER" },
+  );
+  const sEqual = new StateStore({
+    directory: mkDir(),
+    prefixCacheIdleTtlMsDefault: 60000,
+    prefixCacheMaxAgeMsDefault: 60000,
+    prefixCacheMaxEntriesDefault: 1,
+    prefixCacheMaxEntriesPerOwnerDefault: 1,
+  });
+  assert.equal(sEqual.settings().prefixCacheIdleTtlMs, 60000);
+  assert.equal(sEqual.settings().prefixCacheMaxEntries, 1);
+
+  // 6) validateSettings cross-field checks (!partial vs partial)
+  assert.throws(() => validateSettings({ ...defaults, prefixCacheIdleTtlMs: 86400000 }), {
+    code: "INVALID_SETTINGS",
+  });
+  assert.throws(() => validateSettings({ ...defaults, prefixCacheMaxEntries: 16 }), {
+    code: "INVALID_SETTINGS",
+  });
+  assert.throws(
+    () => validateSettings({ prefixCacheIdleTtlMs: 7200000, prefixCacheMaxAgeMs: 3600000 }, { partial: true }),
+    { code: "INVALID_SETTINGS" },
+  );
+  assert.throws(
+    () => validateSettings({ prefixCacheMaxEntriesPerOwner: 64, prefixCacheMaxEntries: 32 }, { partial: true }),
+    { code: "INVALID_SETTINGS" },
+  );
+  assert.doesNotThrow(() => validateSettings({ prefixCacheIdleTtlMs: 86400000 }, { partial: true }));
+  assert.doesNotThrow(() => validateSettings({ prefixCacheMaxEntries: 16 }, { partial: true }));
+
+  // 7) createGateway initializes ContinuationCache with store.settings() env defaults.
+  const appFromEnv = createGateway({ store: sEnv1 });
+  t.after(() => appFromEnv.close());
+  assert.equal(appFromEnv.overview().prefixCache.maxEntries, 48);
+
+  // 8) Real src/gateway-server.mjs startup env var wiring & cross-field rejection.
+  const launchGateway = async (dir, overrides = {}) => {
+    const env = { ...process.env };
+    for (const name of Object.keys(env)) {
+      if (name.startsWith("GATEWAY_") || name === "PORT") delete env[name];
+    }
+    const envDir = mkDir();
+    const envFile = path.join(envDir, ".env");
+    fs.writeFileSync(envFile, "# synthetic\n", { mode: 0o600 });
+    const child = spawn(process.execPath, ["src/gateway-server.mjs"], {
+      env: {
+        ...env,
+        GATEWAY_DATA_DIR: dir,
+        GATEWAY_ENV_FILE: envFile,
+        GATEWAY_ADMIN_PASSWORD: "synthetic-prefix-cache-pw",
+        PORT: "0",
+        ...overrides,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    let errors = "";
+    child.stdout.on("data", (c) => { output += c; });
+    child.stderr.on("data", (c) => { errors += c; });
+    const exited = once(child, "exit");
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGTERM");
+        await exited;
+      }
+    });
+    const until = Date.now() + 10000;
+    while (!output.includes("\n") && child.exitCode === null && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return {
+      child,
+      exited,
+      errors,
+      event: output ? JSON.parse(output.split("\n")[0]) : null,
+    };
+  };
+
+  for (const [overrides, expectedCode] of [
+    [{ GATEWAY_PREFIX_CACHE_IDLE_TTL_MS: "1000" }, "INVALID_PREFIX_CACHE_IDLE_TTL_MS"],
+    [{ GATEWAY_PREFIX_CACHE_MAX_AGE_MS: "bad" }, "INVALID_PREFIX_CACHE_MAX_AGE_MS"],
+    [{ GATEWAY_PREFIX_CACHE_MAX_TURNS: "5000" }, "INVALID_PREFIX_CACHE_MAX_TURNS"],
+    [{ GATEWAY_PREFIX_CACHE_MAX_ENTRIES: "0" }, "INVALID_PREFIX_CACHE_MAX_ENTRIES"],
+    [{ GATEWAY_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER: "2000" }, "INVALID_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER"],
+    [
+      { GATEWAY_PREFIX_CACHE_IDLE_TTL_MS: "7200000", GATEWAY_PREFIX_CACHE_MAX_AGE_MS: "3600000" },
+      "INVALID_PREFIX_CACHE_IDLE_TTL_MS",
+    ],
+    [
+      { GATEWAY_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER: "64", GATEWAY_PREFIX_CACHE_MAX_ENTRIES: "32" },
+      "INVALID_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER",
+    ],
+    // Single env default conflicting with built-in default pair caught by startup validateSettings(settings).
+    [{ GATEWAY_PREFIX_CACHE_IDLE_TTL_MS: "86400000" }, "INVALID_SETTINGS"],
+    [{ GATEWAY_PREFIX_CACHE_MAX_ENTRIES: "16" }, "INVALID_SETTINGS"],
+  ]) {
+    const d = mkDir();
+    const failed = await launchGateway(d, overrides);
+    assert.equal((await failed.exited)[0], 1);
+    assert.equal(JSON.parse(failed.errors.trim()).code, expectedCode);
+    assert.equal(fs.existsSync(path.join(d, "runtime.lock")), false);
+  }
+
+  // Valid startup env vars wire all 5 limits into runtime without persisting them to state.json.
+  const okDir = mkDir();
+  const running = await launchGateway(okDir, {
+    GATEWAY_PREFIX_CACHE: "1",
+    GATEWAY_PREFIX_CACHE_IDLE_TTL_MS: "600000",
+    GATEWAY_PREFIX_CACHE_MAX_AGE_MS: "1800000",
+    GATEWAY_PREFIX_CACHE_MAX_TURNS: "64",
+    GATEWAY_PREFIX_CACHE_MAX_ENTRIES: "24",
+    GATEWAY_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER: "8",
+  });
+  assert.equal(running.event?.event, "gateway.started");
+  const loginRes = await fetch(running.event.origin + "/admin/api/login", {
+    method: "POST",
+    headers: { Origin: running.event.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ password: "synthetic-prefix-cache-pw" }),
+  });
+  const cookie = loginRes.headers.get("set-cookie")?.split(";")[0];
+  const overviewRes = await fetch(running.event.origin + "/admin/api/overview", {
+    headers: { Cookie: cookie, Origin: running.event.origin },
+  });
+  assert.equal(overviewRes.status, 200);
+  const ov = await overviewRes.json();
+  assert.equal(ov.prefixCache.enabled, true);
+  assert.equal(ov.prefixCache.maxEntries, 24);
+  assert.equal(ov.settings.prefixCacheIdleTtlMs, 600000);
+  assert.equal(ov.settings.prefixCacheMaxAgeMs, 1800000);
+  assert.equal(ov.settings.prefixCacheMaxTurns, 64);
+  assert.equal(ov.settings.prefixCacheMaxEntries, 24);
+  assert.equal(ov.settings.prefixCacheMaxEntriesPerOwner, 8);
+  const persisted = JSON.parse(fs.readFileSync(path.join(okDir, "state.json"), "utf8"));
+  assert.equal(Object.hasOwn(persisted.settings, "prefixCacheMaxEntries"), false);
+  running.child.kill("SIGTERM");
+  assert.deepEqual(await running.exited, [0, null]);
+
+  // Existing state.json { prefixCacheMaxAgeMs: 172800000 } + env GATEWAY_PREFIX_CACHE_IDLE_TTL_MS=86400000
+  // (with GATEWAY_PREFIX_CACHE_MAX_AGE_MS unset) starts cleanly in real gateway-server.mjs!
+  const runningPaired = await launchGateway(dirHighMaxAge, {
+    GATEWAY_PREFIX_CACHE_IDLE_TTL_MS: "86400000",
+  });
+  assert.equal(runningPaired.event?.event, "gateway.started");
+  const pairedLogin = await fetch(runningPaired.event.origin + "/admin/api/login", {
+    method: "POST",
+    headers: { Origin: runningPaired.event.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ password: "synthetic-prefix-cache-pw" }),
+  });
+  const pairedCookie = pairedLogin.headers.get("set-cookie")?.split(";")[0];
+  const pairedSettings = await (
+    await fetch(runningPaired.event.origin + "/admin/api/settings", {
+      headers: { Cookie: pairedCookie, Origin: runningPaired.event.origin },
+    })
+  ).json();
+  assert.equal(pairedSettings.prefixCacheIdleTtlMs, 86400000);
+  assert.equal(pairedSettings.prefixCacheMaxAgeMs, 172800000);
+  runningPaired.child.kill("SIGTERM");
+  assert.deepEqual(await runningPaired.exited, [0, null]);
+});
+
+test("ContinuationCache.reconfigure() hot-shrinks non-destructively without bumping epoch, preserves valid + leased entries, and evicts expired/excess idle entries", () => {
+  let now = 1_000_000;
+  const cache = new ContinuationCache({
+    maxEntries: 10,
+    maxEntriesPerOwner: 5,
+    idleTtlMs: 100_000,
+    maxAgeMs: 500_000,
+    maxTurnsPerConversation: 10,
+    now: () => now,
+  });
+
+  const avail = new Set(["acc-1"]);
+  const e0 = cache.epoch;
+  const seed = (owner, hash, convId) =>
+    assert.equal(
+      cache.commitSeed({
+        owner,
+        partition: "",
+        accountId: "acc-1",
+        nextPrefixHash: hash,
+        contBytes: Buffer.from(`tok_${hash}`),
+        convId,
+        enabledEpoch: e0,
+      }),
+      true,
+    );
+
+  // t=1_000_000: seed k1_old (will expire via idleTtlMs) and k1_aged_turns (will advance to 2 turns)
+  seed("k1", "k1_old", "c_k1_old");
+  seed("k1", "k1_turns", "c_k1_turns");
+  const tLease = cache.acquireLease({ owner: "k1", partition: "", prefixHash: "k1_turns", availableAccountIds: avail });
+  assert.ok(tLease);
+  assert.equal(
+    tLease.commit({ nextPrefixHash: "k1_turns_2", nextContBytes: Buffer.from("tok_t2"), nextConvId: "c_k1_turns" }),
+    true,
+  );
+
+  // Advance clock 50_000ms: k1_old is now 50_000ms idle; seed fresh entries for k1 and k2.
+  now += 50_000;
+  seed("k1", "k1_a", "c_k1_a");
+  seed("k1", "k1_b", "c_k1_b");
+  seed("k1", "k1_c", "c_k1_c");
+  seed("k2", "k2_leased", "c_k2_leased");
+  seed("k2", "k2_idle_old", "c_k2_idle_old");
+  seed("k2", "k2_idle_new", "c_k2_idle_new");
+
+  // Acquire an in-flight lease on k2_leased before reconfigure.
+  const inFlightLease = cache.acquireLease({
+    owner: "k2",
+    partition: "",
+    prefixHash: "k2_leased",
+    availableAccountIds: avail,
+  });
+  assert.ok(inFlightLease);
+  assert.equal(cache.snapshot({ enabled: true }).entries, 8);
+  assert.equal(cache.snapshot({ enabled: true }).leased, 1);
+
+  // Reconfigure:
+  // - idleTtlMs=10_000 -> purges k1_old (idle 50_000 > 10_000)
+  // - maxTurnsPerConversation=2 -> purges k1_turns_2 (turns=2 >= 2)
+  // - maxEntriesPerOwner=2 -> trims k1 (k1_a evicted; k1_b, k1_c remain) and k2 (k2_leased is leased, k2_idle_old evicted; k2_leased + k2_idle_new remain)
+  // - maxEntries=3 -> globally trims oldest unleased (k1_b evicted; k1_c, k2_leased, k2_idle_new remain)
+  cache.reconfigure({
+    idleTtlMs: 10_000,
+    maxAgeMs: 100_000,
+    maxTurnsPerConversation: 2,
+    maxEntriesPerOwner: 2,
+    maxEntries: 3,
+  });
+
+  // Epoch MUST NOT bump!
+  assert.equal(cache.epoch, e0);
+  const snap = cache.snapshot({ enabled: true });
+  assert.equal(snap.maxEntries, 3);
+  assert.equal(snap.entries, 3);
+  assert.equal(snap.leased, 1);
+  assert.equal(snap.evictions, 5);
+
+  // Evicted entries are gone; surviving valid unleased entries still peek cleanly.
+  assert.equal(cache.peekAccountId("k1", "", "k1_old"), null);
+  assert.equal(cache.peekAccountId("k1", "", "k1_turns_2"), null);
+  assert.equal(cache.peekAccountId("k1", "", "k1_a"), null);
+  assert.equal(cache.peekAccountId("k1", "", "k1_b"), null);
+  assert.equal(cache.peekAccountId("k2", "", "k2_idle_old"), null);
+  assert.equal(cache.peekAccountId("k1", "", "k1_c"), "acc-1");
+  assert.equal(cache.peekAccountId("k2", "", "k2_idle_new"), "acc-1");
+
+  // Raise maxTurnsPerConversation back to 5 so k2_leased can commit its next turn cleanly!
+  cache.reconfigure({ maxTurnsPerConversation: 5 });
+  assert.equal(
+    inFlightLease.commit({
+      nextPrefixHash: "k2_leased_next",
+      nextContBytes: Buffer.from("tok_k2_next"),
+      nextConvId: "c_k2_leased",
+      savedWireBytes: 256,
+    }),
+    true,
+  );
+  assert.equal(cache.peekAccountId("k2", "", "k2_leased_next"), "acc-1");
+
+  // Surviving valid unleased entry (k1_c) can still acquire & commit after reconfigure.
+  const k1cLease = cache.acquireLease({ owner: "k1", partition: "", prefixHash: "k1_c", availableAccountIds: avail });
+  assert.ok(k1cLease);
+  assert.equal(
+    k1cLease.commit({
+      nextPrefixHash: "k1_c_next",
+      nextContBytes: Buffer.from("tok_k1c_next"),
+      nextConvId: "c_k1_c",
+    }),
+    true,
+  );
+  assert.equal(cache.peekAccountId("k1", "", "k1_c_next"), "acc-1");
+
+  // Edge case: shrinking maxEntries & maxEntriesPerOwner below leased count terminates cleanly without touching leased entries.
+  const leaseA = cache.acquireLease({ owner: "k2", partition: "", prefixHash: "k2_leased_next", availableAccountIds: avail });
+  const leaseB = cache.acquireLease({ owner: "k2", partition: "", prefixHash: "k2_idle_new", availableAccountIds: avail });
+  assert.ok(leaseA && leaseB);
+  cache.reconfigure({ maxEntries: 1, maxEntriesPerOwner: 1 });
+  const snapLeased = cache.snapshot({ enabled: true });
+  assert.equal(snapLeased.maxEntries, 1);
+  assert.equal(snapLeased.entries, 2); // k1_c_next (unleased) was evicted; both leased k2 entries preserved!
+  assert.equal(snapLeased.leased, 2);
+  assert.equal(cache.peekAccountId("k1", "", "k1_c_next"), null);
+  leaseA.releaseWithoutCommit();
+  leaseB.releaseWithoutCommit();
+});
+
+test("Admin API PATCH /admin/api/settings enforces cross-field validation without mutation, accepts simultaneous valid PATCH, and hot-reconfigures live ContinuationCache", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+
+  // Defaults exposed via GET /admin/api/settings and overview().prefixCache.maxEntries.
+  const initGet = await (await f.admin("settings")).json();
+  assert.equal(initGet.prefixCacheIdleTtlMs, 14400000);
+  assert.equal(initGet.prefixCacheMaxAgeMs, 43200000);
+  assert.equal(initGet.prefixCacheMaxTurns, 512);
+  assert.equal(initGet.prefixCacheMaxEntries, 128);
+  assert.equal(initGet.prefixCacheMaxEntriesPerOwner, 32);
+  assert.equal(f.app.overview().prefixCache.maxEntries, 128);
+
+  // Partial PATCH violating cross-field or single-field bounds must fail 400 INVALID_SETTINGS without mutating memory or disk.
+  const beforeSettings = f.store.settings();
+  const beforeDisk = fs.readFileSync(f.store.file);
+  for (const invalidBody of [
+    { prefixCacheIdleTtlMs: 86400000 }, // > default maxAgeMs (43200000)
+    { prefixCacheMaxAgeMs: 3600000 }, // < default idleTtlMs (14400000)
+    { prefixCacheMaxEntries: 16 }, // < default maxEntriesPerOwner (32)
+    { prefixCacheMaxEntriesPerOwner: 200 }, // > default maxEntries (128)
+    { prefixCacheIdleTtlMs: 7200000, prefixCacheMaxAgeMs: 3600000 }, // simultaneous conflicting pair
+    { prefixCacheMaxEntriesPerOwner: 64, prefixCacheMaxEntries: 32 }, // simultaneous conflicting pair
+    { prefixCacheIdleTtlMs: 59999 },
+    { prefixCacheMaxAgeMs: 2592000001 },
+    { prefixCacheMaxTurns: 0 },
+    { prefixCacheMaxTurns: 4097 },
+    { prefixCacheMaxEntries: 4097 },
+    { prefixCacheMaxEntriesPerOwner: 1025 },
+    { prefixCacheMaxEntries: 12.5 },
+    { prefixCacheMaxTurns: "64" },
+  ]) {
+    const res = await f.admin("settings", { method: "PATCH", body: invalidBody });
+    assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(invalidBody)}`);
+    assert.equal((await res.json()).error.code, "INVALID_SETTINGS");
+    assert.deepEqual(f.store.settings(), beforeSettings);
+    assert.deepEqual(fs.readFileSync(f.store.file), beforeDisk);
+  }
+
+  // Simultaneous valid PATCH enables prefix cache and sets custom limits (3 global, 3 per-owner).
+  const enablePatch = await f.admin("settings", {
+    method: "PATCH",
+    body: {
+      prefixCacheEnabled: true,
+      prefixCacheIdleTtlMs: 120000,
+      prefixCacheMaxAgeMs: 300000,
+      prefixCacheMaxTurns: 16,
+      prefixCacheMaxEntries: 3,
+      prefixCacheMaxEntriesPerOwner: 3,
+    },
+  });
+  assert.equal(enablePatch.status, 200);
+  const enableJson = await enablePatch.json();
+  assert.equal(enableJson.prefixCacheEnabled, true);
+  assert.equal(enableJson.prefixCacheIdleTtlMs, 120000);
+  assert.equal(enableJson.prefixCacheMaxAgeMs, 300000);
+  assert.equal(enableJson.prefixCacheMaxTurns, 16);
+  assert.equal(enableJson.prefixCacheMaxEntries, 3);
+  assert.equal(enableJson.prefixCacheMaxEntriesPerOwner, 3);
+  assert.equal(f.app.overview().prefixCache.maxEntries, 3);
+
+  // Set up deterministic upstream that gates the 4th call (delta hit on conv3).
+  let callNo = 0;
+  let conv3Gate = null;
+  f.app.provider.openTurn = (_token, opts) => {
+    callNo++;
+    const n = callNo;
+    const text = opts.messages[0].content;
+    const cid = opts.continuation
+      ? (text.includes("conv3") ? "c_hot_3" : text.includes("conv2") ? "c_hot_2" : "c_hot_1")
+      : `c_hot_${n}`;
+    const gate = n === 4 ? gateControl() : null;
+    if (gate) conv3Gate = gate;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          if (gate) await gate.promise;
+          yield { type: "frame", bytes: contFrame(cid, `tok_${n}`) };
+          yield { type: "frame", bytes: responseFrame(`Hot reply ${n}`, { convId: cid }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() { gate?.release(); },
+    };
+  };
+
+  // Seed 3 distinct conversations: conv1 (oldest idle), conv2 (valid idle), conv3 (will be leased in-flight).
+  for (const label of ["conv1", "conv2", "conv3"]) {
+    const r = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: `Seed ${label}` }] });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-gemini-prefix-cache"), "seed");
+  }
+  assert.equal(f.app.overview().prefixCache.entries, 3);
+
+  // Start an in-flight delta hit on conv3 and hold it while leased.
+  const inflightConv3 = sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: "Seed conv3" },
+      { role: "assistant", content: "Hot reply 3" },
+      { role: "user", content: "Follow up conv3" },
+    ],
+  });
+  while (!conv3Gate) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(f.app.overview().prefixCache.leased, 1);
+
+  // Hot-shrink maxEntries & maxEntriesPerOwner from 3 -> 2 while conv3 is leased!
+  const shrinkPatch = await f.admin("settings", {
+    method: "PATCH",
+    body: { prefixCacheMaxEntries: 2, prefixCacheMaxEntriesPerOwner: 2 },
+  });
+  assert.equal(shrinkPatch.status, 200);
+  const afterShrink = f.app.overview().prefixCache;
+  assert.equal(afterShrink.maxEntries, 2);
+  assert.equal(afterShrink.entries, 2);
+  assert.equal(afterShrink.leased, 1);
+  assert.equal(afterShrink.evictions, 1);
+
+  // Release conv3 -> completes as HIT and commits cleanly despite hot shrink!
+  conv3Gate.release();
+  const conv3Res = await inflightConv3;
+  assert.equal(conv3Res.status, 200);
+  assert.equal(conv3Res.headers.get("x-gemini-prefix-cache"), "hit");
+
+  // conv2 (valid unleased cursor) STILL hits after hot shrink!
+  const conv2Hit = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: "Seed conv2" },
+      { role: "assistant", content: "Hot reply 2" },
+      { role: "user", content: "Follow up conv2" },
+    ],
+  });
+  assert.equal(conv2Hit.status, 200);
+  assert.equal(conv2Hit.headers.get("x-gemini-prefix-cache"), "hit");
+
+  // conv3 turn 3 ALSO hits off its committed cursor!
+  const conv3Turn3 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: "Seed conv3" },
+      { role: "assistant", content: "Hot reply 3" },
+      { role: "user", content: "Follow up conv3" },
+      { role: "assistant", content: "Hot reply 4" },
+      { role: "user", content: "Third turn conv3" },
+    ],
+  });
+  assert.equal(conv3Turn3.status, 200);
+  assert.equal(conv3Turn3.headers.get("x-gemini-prefix-cache"), "hit");
+
+  // conv1 (oldest idle entry) was evicted by the hot shrink -> misses cleanly!
+  const conv1Miss = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: "Seed conv1" },
+      { role: "assistant", content: "Hot reply 1" },
+      { role: "user", content: "Follow up conv1" },
+    ],
+  });
+  assert.equal(conv1Miss.status, 200);
+  assert.equal(conv1Miss.headers.get("x-gemini-prefix-cache"), "miss");
+
+  // Disabling prefixCacheEnabled still clears all cached entries while updating limits.
+  const disablePatch = await f.admin("settings", {
+    method: "PATCH",
+    body: { prefixCacheEnabled: false, prefixCacheMaxEntries: 64, prefixCacheMaxEntriesPerOwner: 16 },
+  });
+  assert.equal(disablePatch.status, 200);
+  assert.equal(f.app.overview().prefixCache.enabled, false);
+  assert.equal(f.app.overview().prefixCache.entries, 0);
+  assert.equal(f.app.overview().prefixCache.maxEntries, 64);
 });

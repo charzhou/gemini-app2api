@@ -438,7 +438,14 @@ export function createGateway({
   const controllers = new Set(),
     inFlightTasks = new Set();
   let admission = null;
-  const continuationCache = new ContinuationCache();
+  const prefixCacheConfig = (s) => ({
+    maxEntries: s.prefixCacheMaxEntries,
+    maxEntriesPerOwner: s.prefixCacheMaxEntriesPerOwner,
+    idleTtlMs: s.prefixCacheIdleTtlMs,
+    maxAgeMs: s.prefixCacheMaxAgeMs,
+    maxTurnsPerConversation: s.prefixCacheMaxTurns,
+  });
+  const continuationCache = new ContinuationCache(prefixCacheConfig(store.settings()));
   const PRE_OUTPUT_CONTINUATION_FALLBACK_CODES = new Set([
     "CONTINUATION_STALE_HANDLE",
     "NATIVE_TURN_FAILED",
@@ -1913,6 +1920,7 @@ export function createGateway({
           if (req.aborted || res.destroyed) return;
           const value = store.updateSettings(body);
           admission.reconfigure();
+          continuationCache.reconfigure(prefixCacheConfig(value));
           if (value.prefixCacheEnabled !== true) continuationCache.clear();
           // Accepted work keeps its settings snapshot; saving never aborts it.
           if (active) settingsInvalidationPending = true;

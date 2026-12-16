@@ -74,6 +74,11 @@ export const defaults = Object.freeze({
   mcpEnabled: true,
   nativeYoutubeEnabled: false,
   prefixCacheEnabled: false,
+  prefixCacheIdleTtlMs: 14400000,
+  prefixCacheMaxAgeMs: 43200000,
+  prefixCacheMaxTurns: 512,
+  prefixCacheMaxEntries: 128,
+  prefixCacheMaxEntriesPerOwner: 32,
   queueWaitMs: 0,
   queueMaxPending: 16,
   downgradeBackoffRetries: 0,
@@ -97,6 +102,36 @@ function parseStrictIntEnv(raw, code) {
   if (!/^\d+$/.test(raw)) throw fault(code);
   const n = Number(raw);
   if (!Number.isSafeInteger(n)) throw fault(code);
+  return n;
+}
+export function parsePrefixCacheIdleTtlMsEnv(raw) {
+  const n = parseStrictIntEnv(raw, "INVALID_PREFIX_CACHE_IDLE_TTL_MS");
+  if (n === undefined) return undefined;
+  if (n < 60000 || n > 604800000) throw fault("INVALID_PREFIX_CACHE_IDLE_TTL_MS");
+  return n;
+}
+export function parsePrefixCacheMaxAgeMsEnv(raw) {
+  const n = parseStrictIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_AGE_MS");
+  if (n === undefined) return undefined;
+  if (n < 60000 || n > 2592000000) throw fault("INVALID_PREFIX_CACHE_MAX_AGE_MS");
+  return n;
+}
+export function parsePrefixCacheMaxTurnsEnv(raw) {
+  const n = parseStrictIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_TURNS");
+  if (n === undefined) return undefined;
+  if (n < 1 || n > 4096) throw fault("INVALID_PREFIX_CACHE_MAX_TURNS");
+  return n;
+}
+export function parsePrefixCacheMaxEntriesEnv(raw) {
+  const n = parseStrictIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_ENTRIES");
+  if (n === undefined) return undefined;
+  if (n < 1 || n > 4096) throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES");
+  return n;
+}
+export function parsePrefixCacheMaxEntriesPerOwnerEnv(raw) {
+  const n = parseStrictIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER");
+  if (n === undefined) return undefined;
+  if (n < 1 || n > 1024) throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER");
   return n;
 }
 export function parseQueueWaitMsEnv(raw) {
@@ -129,6 +164,11 @@ export function validateSettings(input, { partial = false } = {}) {
         "mcpEnabled",
         "nativeYoutubeEnabled",
         "prefixCacheEnabled",
+        "prefixCacheIdleTtlMs",
+        "prefixCacheMaxAgeMs",
+        "prefixCacheMaxTurns",
+        "prefixCacheMaxEntries",
+        "prefixCacheMaxEntriesPerOwner",
         "queueWaitMs",
         "queueMaxPending",
         "downgradeBackoffRetries",
@@ -147,6 +187,11 @@ export function validateSettings(input, { partial = false } = {}) {
     maxBodyBytes: [1024, 256 * 1024 * 1024],
     maxPromptBytes: [0, 16 * 1024 * 1024],
     maxRequestImages: [0, 256],
+    prefixCacheIdleTtlMs: [60000, 604800000],
+    prefixCacheMaxAgeMs: [60000, 2592000000],
+    prefixCacheMaxTurns: [1, 4096],
+    prefixCacheMaxEntries: [1, 4096],
+    prefixCacheMaxEntriesPerOwner: [1, 1024],
     queueMaxPending: [1, 32],
     downgradeBackoffRetries: [0, 2],
     sessionTtlMs: [1000, 86400000],
@@ -169,6 +214,30 @@ export function validateSettings(input, { partial = false } = {}) {
         throw fault("INVALID_SETTINGS");
     } else if (!Number.isSafeInteger(v) || v < ranges[k][0] || v > ranges[k][1])
       throw fault("INVALID_SETTINGS");
+  }
+  if (!partial) {
+    const idleTtlMs = input.prefixCacheIdleTtlMs ?? defaults.prefixCacheIdleTtlMs;
+    const maxAgeMs = input.prefixCacheMaxAgeMs ?? defaults.prefixCacheMaxAgeMs;
+    if (idleTtlMs > maxAgeMs) throw fault("INVALID_SETTINGS");
+    const maxEntriesPerOwner =
+      input.prefixCacheMaxEntriesPerOwner ?? defaults.prefixCacheMaxEntriesPerOwner;
+    const maxEntries = input.prefixCacheMaxEntries ?? defaults.prefixCacheMaxEntries;
+    if (maxEntriesPerOwner > maxEntries) throw fault("INVALID_SETTINGS");
+  } else {
+    if (
+      Object.hasOwn(input, "prefixCacheIdleTtlMs") &&
+      Object.hasOwn(input, "prefixCacheMaxAgeMs") &&
+      input.prefixCacheIdleTtlMs > input.prefixCacheMaxAgeMs
+    ) {
+      throw fault("INVALID_SETTINGS");
+    }
+    if (
+      Object.hasOwn(input, "prefixCacheMaxEntriesPerOwner") &&
+      Object.hasOwn(input, "prefixCacheMaxEntries") &&
+      input.prefixCacheMaxEntriesPerOwner > input.prefixCacheMaxEntries
+    ) {
+      throw fault("INVALID_SETTINGS");
+    }
   }
   return input;
 }
@@ -490,6 +559,11 @@ export class StateStore {
     defaultProfile = DEFAULT_OAUTH_PROFILE,
     nativeYoutubeDefault = undefined,
     prefixCacheDefault = undefined,
+    prefixCacheIdleTtlMsDefault = undefined,
+    prefixCacheMaxAgeMsDefault = undefined,
+    prefixCacheMaxTurnsDefault = undefined,
+    prefixCacheMaxEntriesDefault = undefined,
+    prefixCacheMaxEntriesPerOwnerDefault = undefined,
     queueWaitMsDefault = undefined,
     queueMaxPendingDefault = undefined,
     downgradeBackoffRetriesDefault = undefined,
@@ -502,6 +576,35 @@ export class StateStore {
     if (prefixCacheDefault !== undefined && typeof prefixCacheDefault !== "boolean") {
       throw fault("INVALID_PREFIX_CACHE");
     }
+    if (prefixCacheIdleTtlMsDefault !== undefined && (!Number.isSafeInteger(prefixCacheIdleTtlMsDefault) || prefixCacheIdleTtlMsDefault < 60000 || prefixCacheIdleTtlMsDefault > 604800000)) {
+      throw fault("INVALID_PREFIX_CACHE_IDLE_TTL_MS");
+    }
+    if (prefixCacheMaxAgeMsDefault !== undefined && (!Number.isSafeInteger(prefixCacheMaxAgeMsDefault) || prefixCacheMaxAgeMsDefault < 60000 || prefixCacheMaxAgeMsDefault > 2592000000)) {
+      throw fault("INVALID_PREFIX_CACHE_MAX_AGE_MS");
+    }
+    if (prefixCacheMaxTurnsDefault !== undefined && (!Number.isSafeInteger(prefixCacheMaxTurnsDefault) || prefixCacheMaxTurnsDefault < 1 || prefixCacheMaxTurnsDefault > 4096)) {
+      throw fault("INVALID_PREFIX_CACHE_MAX_TURNS");
+    }
+    if (prefixCacheMaxEntriesDefault !== undefined && (!Number.isSafeInteger(prefixCacheMaxEntriesDefault) || prefixCacheMaxEntriesDefault < 1 || prefixCacheMaxEntriesDefault > 4096)) {
+      throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES");
+    }
+    if (prefixCacheMaxEntriesPerOwnerDefault !== undefined && (!Number.isSafeInteger(prefixCacheMaxEntriesPerOwnerDefault) || prefixCacheMaxEntriesPerOwnerDefault < 1 || prefixCacheMaxEntriesPerOwnerDefault > 1024)) {
+      throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER");
+    }
+    if (
+      prefixCacheIdleTtlMsDefault !== undefined &&
+      prefixCacheMaxAgeMsDefault !== undefined &&
+      prefixCacheIdleTtlMsDefault > prefixCacheMaxAgeMsDefault
+    ) {
+      throw fault("INVALID_PREFIX_CACHE_IDLE_TTL_MS");
+    }
+    if (
+      prefixCacheMaxEntriesPerOwnerDefault !== undefined &&
+      prefixCacheMaxEntriesDefault !== undefined &&
+      prefixCacheMaxEntriesPerOwnerDefault > prefixCacheMaxEntriesDefault
+    ) {
+      throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES_PER_OWNER");
+    }
     if (queueWaitMsDefault !== undefined && (!Number.isSafeInteger(queueWaitMsDefault) || (queueWaitMsDefault !== 0 && (queueWaitMsDefault < 100 || queueWaitMsDefault > 90000)))) {
       throw fault("INVALID_QUEUE_WAIT_MS");
     }
@@ -513,6 +616,11 @@ export class StateStore {
     }
     this.nativeYoutubeDefault = nativeYoutubeDefault;
     this.prefixCacheDefault = prefixCacheDefault;
+    this.prefixCacheIdleTtlMsDefault = prefixCacheIdleTtlMsDefault;
+    this.prefixCacheMaxAgeMsDefault = prefixCacheMaxAgeMsDefault;
+    this.prefixCacheMaxTurnsDefault = prefixCacheMaxTurnsDefault;
+    this.prefixCacheMaxEntriesDefault = prefixCacheMaxEntriesDefault;
+    this.prefixCacheMaxEntriesPerOwnerDefault = prefixCacheMaxEntriesPerOwnerDefault;
     this.queueWaitMsDefault = queueWaitMsDefault;
     this.queueMaxPendingDefault = queueMaxPendingDefault;
     this.downgradeBackoffRetriesDefault = downgradeBackoffRetriesDefault;
@@ -541,6 +649,7 @@ export class StateStore {
       this._loadFromDisk();
     } else {
       this.data = this._initialData();
+      validateSettings(this.settings());
       if (createIfMissing) this.save();
     }
   }
@@ -573,6 +682,11 @@ export class StateStore {
     const {
       nativeYoutubeEnabled: _defaultNativeYoutube,
       prefixCacheEnabled: _defaultPrefixCache,
+      prefixCacheIdleTtlMs: _defaultPrefixCacheIdleTtlMs,
+      prefixCacheMaxAgeMs: _defaultPrefixCacheMaxAgeMs,
+      prefixCacheMaxTurns: _defaultPrefixCacheMaxTurns,
+      prefixCacheMaxEntries: _defaultPrefixCacheMaxEntries,
+      prefixCacheMaxEntriesPerOwner: _defaultPrefixCacheMaxEntriesPerOwner,
       queueWaitMs: _defaultQueueWaitMs,
       queueMaxPending: _defaultQueueMaxPending,
       downgradeBackoffRetries: _defaultDowngradeBackoffRetries,
@@ -604,7 +718,7 @@ export class StateStore {
       (loaded.admin !== null && (!loaded.admin?.hash || !loaded.admin?.salt))
     )
       throw fault("INVALID_STATE", 503);
-    validateSettings(currentStoredSettings(loaded.settings));
+    validateSettings({ ...this._mergedDefaults(), ...currentStoredSettings(loaded.settings) });
     if (
       (loaded.profile === null || loaded.profile === undefined) &&
       loaded.accounts.length === 0 &&
@@ -618,7 +732,9 @@ export class StateStore {
     if (fs.existsSync(this.file)) {
       this._loadFromDisk();
     } else {
-      this.data = this._initialData();
+      const initial = this._initialData();
+      validateSettings({ ...this._mergedDefaults(), ...initial.settings });
+      this.data = initial;
     }
     return this.data;
   }
@@ -871,16 +987,23 @@ export class StateStore {
     this.data.admin = passwordRecord(value);
     this.save();
   }
-  settings() {
-    const mergedDefaults = {
+  _mergedDefaults() {
+    return {
       ...defaults,
       ...(this.nativeYoutubeDefault !== undefined ? { nativeYoutubeEnabled: this.nativeYoutubeDefault } : {}),
       ...(this.prefixCacheDefault !== undefined ? { prefixCacheEnabled: this.prefixCacheDefault } : {}),
+      ...(this.prefixCacheIdleTtlMsDefault !== undefined ? { prefixCacheIdleTtlMs: this.prefixCacheIdleTtlMsDefault } : {}),
+      ...(this.prefixCacheMaxAgeMsDefault !== undefined ? { prefixCacheMaxAgeMs: this.prefixCacheMaxAgeMsDefault } : {}),
+      ...(this.prefixCacheMaxTurnsDefault !== undefined ? { prefixCacheMaxTurns: this.prefixCacheMaxTurnsDefault } : {}),
+      ...(this.prefixCacheMaxEntriesDefault !== undefined ? { prefixCacheMaxEntries: this.prefixCacheMaxEntriesDefault } : {}),
+      ...(this.prefixCacheMaxEntriesPerOwnerDefault !== undefined ? { prefixCacheMaxEntriesPerOwner: this.prefixCacheMaxEntriesPerOwnerDefault } : {}),
       ...(this.queueWaitMsDefault !== undefined ? { queueWaitMs: this.queueWaitMsDefault } : {}),
       ...(this.queueMaxPendingDefault !== undefined ? { queueMaxPending: this.queueMaxPendingDefault } : {}),
       ...(this.downgradeBackoffRetriesDefault !== undefined ? { downgradeBackoffRetries: this.downgradeBackoffRetriesDefault } : {}),
     };
-    return { ...mergedDefaults, ...currentStoredSettings(this.data.settings) };
+  }
+  settings() {
+    return { ...this._mergedDefaults(), ...currentStoredSettings(this.data.settings) };
   }
   nativeYoutubeSource() {
     if (Object.hasOwn(this.data.settings || {}, "nativeYoutubeEnabled")) return "state";
@@ -902,8 +1025,24 @@ export class StateStore {
   }
   updateSettings(value) {
     validateSettings(value, { partial: true });
+    const effective = { ...this.settings(), ...value };
+    validateSettings(effective);
     const prev = { ...this.data.settings };
-    this.data.settings = { ...this.data.settings, ...value };
+    const nextStored = { ...this.data.settings, ...value };
+    const storedIdleTtlMs = nextStored.prefixCacheIdleTtlMs ?? defaults.prefixCacheIdleTtlMs;
+    const storedMaxAgeMs = nextStored.prefixCacheMaxAgeMs ?? defaults.prefixCacheMaxAgeMs;
+    if (storedIdleTtlMs > storedMaxAgeMs) {
+      nextStored.prefixCacheIdleTtlMs = effective.prefixCacheIdleTtlMs;
+      nextStored.prefixCacheMaxAgeMs = effective.prefixCacheMaxAgeMs;
+    }
+    const storedMaxEntriesPerOwner =
+      nextStored.prefixCacheMaxEntriesPerOwner ?? defaults.prefixCacheMaxEntriesPerOwner;
+    const storedMaxEntries = nextStored.prefixCacheMaxEntries ?? defaults.prefixCacheMaxEntries;
+    if (storedMaxEntriesPerOwner > storedMaxEntries) {
+      nextStored.prefixCacheMaxEntriesPerOwner = effective.prefixCacheMaxEntriesPerOwner;
+      nextStored.prefixCacheMaxEntries = effective.prefixCacheMaxEntries;
+    }
+    this.data.settings = nextStored;
     try {
       this.save();
     } catch (err) {
