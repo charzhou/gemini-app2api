@@ -1283,12 +1283,12 @@ test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini Gen
           if (n === 1) {
             // Stream echoed ZWS split across frames inside prose AND tool_call arguments,
             // ending with a separate completion-only frame (text: null, completed: true).
-            yield { type: "frame", bytes: responseFrame("Inspecting Google\u200b", { convId: "c_gdocs_cache", completed: false }) };
-            yield { type: "frame", bytes: responseFrame("Inspecting Google\u200b Do", { convId: "c_gdocs_cache", completed: false }) };
+            yield { type: "frame", bytes: responseFrame("Inspecting Google Do\u200b", { convId: "c_gdocs_cache", completed: false }) };
+            yield { type: "frame", bytes: responseFrame("Inspecting Google Do\u200bc", { convId: "c_gdocs_cache", completed: false }) };
             yield {
               type: "frame",
               bytes: responseFrame(
-                'Inspecting Google\u200b Docs via plugin/g\u200bdocs\n```tool_call\n{"name":"read_file","arguments":{"path":"plugin/g\u200bdocs","url":"https://docs\u200b.google.com/d/1"}}\n```',
+                'Inspecting Google Do\u200bcs via plugin/gdo\u200bcs and <Sh\u200beet>\n```tool_call\n{"name":"read_file","arguments":{"path":"plugin/gdo\u200bcs","url":"https://do\u200bcs.google.com/d/1","yt":"https://you\u200btu.be/abc"}}\n```',
                 { convId: "c_gdocs_cache", completed: false },
               ),
             };
@@ -1303,16 +1303,16 @@ test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini Gen
               ]))),
             };
           } else if (n === 2) {
-            // Turn 2 delta has NO gdocs/Google Docs text, yet Robin echoes ZWS from Turn 1's cached memory.
+            // Turn 2 delta has NO triggers, yet Robin echoes ZWS from Turn 1's cached memory.
             yield {
               type: "frame",
-              bytes: responseFrame("Confirmed plugin/g\u200bdocs and Google\u200b Sheets are ready.", { convId: "c_gdocs_cache", completed: true }),
+              bytes: responseFrame("Confirmed plugin/gdo\u200bcs, Google Sh\u200beets, <Sh\u200beet>, and you\u200btube.com are ready.", { convId: "c_gdocs_cache", completed: true }),
             };
           } else {
-            // Turn 3: caller literally sent g\u200bdocs, so echoed g\u200bdocs must be preserved verbatim.
+            // Turn 3: caller literally sent gdo\u200bcs, so echoed gdo\u200bcs must be preserved verbatim.
             yield {
               type: "frame",
-              bytes: responseFrame("Literal g\u200bdocs kept, Google\u200b Docs restored.", { convId: "c_gdocs_cache", completed: true }),
+              bytes: responseFrame("Literal gdo\u200bcs kept, Google Sh\u200beet restored.", { convId: "c_gdocs_cache", completed: true }),
             };
           }
           yield { type: "end", httpStatus: 200, grpcStatus: 0 };
@@ -1343,7 +1343,9 @@ test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini Gen
         "<featured_plugins>",
         "- Google Docs (antigravity-plugins-official/plugin/gdocs): Read docs.",
         "- Google Sheets (antigravity-plugins-official/plugin/gsheets): Read sheets.",
+        "- UI component: <Sheet> and bottom sheet",
         "- Docs URL: https://docs.google.com/document/d/1",
+        "- Video URL: https://www.youtube.com/watch?v=1 and https://youtu.be/abc",
         "</featured_plugins>",
       ].join("\n"),
     }],
@@ -1354,7 +1356,7 @@ test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini Gen
       description: "Read a file",
       parameters: {
         type: "OBJECT",
-        properties: { path: { type: "STRING" }, url: { type: "STRING" } },
+        properties: { path: { type: "STRING" }, url: { type: "STRING" }, yt: { type: "STRING" } },
         required: ["path"],
       },
     }],
@@ -1372,14 +1374,16 @@ test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini Gen
   assert.equal(r1.status, 200);
   assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
   const p1 = parseGeminiSse(await r1.text());
-  assert.equal(p1.text.trim(), "Inspecting Google Docs via plugin/gdocs");
+  assert.equal(p1.text.trim(), "Inspecting Google Docs via plugin/gdocs and <Sheet>");
   assert.equal(p1.text.includes("\u200b"), false);
   assert.equal(p1.calls.length, 1);
-  assert.deepEqual(p1.calls[0].args, { path: "plugin/gdocs", url: "https://docs.google.com/d/1" });
+  assert.deepEqual(p1.calls[0].args, { path: "plugin/gdocs", url: "https://docs.google.com/d/1", yt: "https://youtu.be/abc" });
   assert.equal(wireLog[0].hasCont, false);
+  assert.doesNotMatch(wireLog[0].text, /(?<![A-Za-z0-9_])sheet(?![A-Za-z0-9_])/i);
   assert.doesNotMatch(wireLog[0].text, /(?<![A-Za-z0-9])g(?:docs?|sheets?)(?![A-Za-z0-9])/i);
   assert.doesNotMatch(wireLog[0].text, /(?<![A-Za-z0-9])google[ \t\r\n]{0,8}(?:docs?|sheets?)(?![A-Za-z0-9])/i);
   assert.doesNotMatch(wireLog[0].text, /(?<![A-Za-z0-9])docs?\.google(?![A-Za-z0-9])/i);
+  assert.doesNotMatch(wireLog[0].text, /(?<![A-Za-z0-9])(?:youtube(?:-nocookie)?\.com|youtu\.be)(?![A-Za-z0-9])/i);
 
   // Turn 2: clean replay (ID stripped) + clean delta (no triggers in delta) -> HIT + unescapes Turn 1 memory echo!
   const r2 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
@@ -1392,8 +1396,8 @@ test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini Gen
         {
           role: "model",
           parts: [
-            { text: "Inspecting Google Docs via plugin/gdocs" },
-            { functionCall: { name: "read_file", args: { url: "https://docs.google.com/d/1", path: "plugin/gdocs" } } },
+            { text: "Inspecting Google Docs via plugin/gdocs and <Sheet>" },
+            { functionCall: { name: "read_file", args: { yt: "https://youtu.be/abc", url: "https://docs.google.com/d/1", path: "plugin/gdocs" } } },
           ],
         },
         { role: "user", parts: [{ functionResponse: { name: "read_file", response: { ok: true } } }] },
@@ -1404,10 +1408,10 @@ test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini Gen
   assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
   const p2 = parseGeminiSse(await r2.text());
   assert.equal(wireLog[1].hasCont, true);
-  assert.equal(p2.text, "Confirmed plugin/gdocs and Google Sheets are ready.");
+  assert.equal(p2.text, "Confirmed plugin/gdocs, Google Sheets, <Sheet>, and youtube.com are ready.");
   assert.equal(p2.text.includes("\u200b"), false);
 
-  // Turn 3: caller explicitly sends literal g\u200bdocs -> HIT, g\u200bdocs preserved while Google\u200b Docs still restored!
+  // Turn 3: caller explicitly sends literal gdo\u200bcs -> HIT, gdo\u200bcs preserved while Google Sh\u200beet still restored!
   const r3 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
     method: "POST",
     body: {
@@ -1418,13 +1422,13 @@ test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini Gen
         {
           role: "model",
           parts: [
-            { text: "Inspecting Google Docs via plugin/gdocs" },
-            { functionCall: { name: "read_file", args: { path: "plugin/gdocs", url: "https://docs.google.com/d/1" } } },
+            { text: "Inspecting Google Docs via plugin/gdocs and <Sheet>" },
+            { functionCall: { name: "read_file", args: { path: "plugin/gdocs", url: "https://docs.google.com/d/1", yt: "https://youtu.be/abc" } } },
           ],
         },
         { role: "user", parts: [{ functionResponse: { name: "read_file", response: { ok: true } } }] },
-        { role: "model", parts: [{ text: "Confirmed plugin/gdocs and Google Sheets are ready." }] },
-        { role: "user", parts: [{ text: "Why does literal g\u200bdocs contain a zero-width space?" }] },
+        { role: "model", parts: [{ text: "Confirmed plugin/gdocs, Google Sheets, <Sheet>, and youtube.com are ready." }] },
+        { role: "user", parts: [{ text: "Why does literal gdo\u200bcs contain a zero-width space?" }] },
       ],
     },
   });
@@ -1432,5 +1436,473 @@ test("Robin wire trigger escaping + continuation wireEscapeMask keeps Gemini Gen
   assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
   const p3 = parseGeminiSse(await r3.text());
   assert.equal(wireLog[2].hasCont, true);
-  assert.equal(p3.text, "Literal g\u200bdocs kept, Google Docs restored.");
+  assert.equal(p3.text, "Literal gdo\u200bcs kept, Google Sheet restored.");
+});
+
+test("cs=1 postToolIdleStall seeds continuation handle on streaming Gemini GenAI so Turn 2 hits delta cache with wireEscapeMask", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+  f.app.provider.postToolIdleMs = 40;
+  f.app.provider.postOutputIdleMs = 50;
+  f.app.provider.postOutputToolIdleMs = 50;
+
+  const wireLog = [];
+  let turnNum = 0;
+  f.app.provider.openTurn = (_token, opts) => {
+    turnNum++;
+    const n = turnNum;
+    wireLog.push({ hasCont: Buffer.isBuffer(opts.continuation), text: opts.messages[0].content });
+    let releaseStall = null;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "headers", httpStatus: 200 };
+          yield { type: "frame", bytes: contFrame("c_cs1_tool", `tok_${n}`) };
+          if (n === 1) {
+            yield {
+              type: "frame",
+              bytes: responseFrame(
+                'Checking Google Sh\u200beet.\n```tool_call\n{"name":"read_file","arguments":{"path":"spec.txt"}}\n```',
+                { convId: "c_cs1_tool", completed: false },
+              ),
+            };
+            // Stall indefinitely at cs=1 (never emit completed:true or end) until postToolIdleMs cancels.
+            await new Promise((resolve) => { releaseStall = resolve; });
+            return;
+          }
+          yield {
+            type: "frame",
+            bytes: responseFrame("Delta reply after cs=1 tool seed: Google Sh\u200beet ok.", { convId: "c_cs1_tool", completed: true }),
+          };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() { releaseStall?.(); },
+    };
+  };
+
+  const parseGeminiSse = (body) => {
+    let text = "";
+    const calls = [];
+    for (const line of body.split("\n")) {
+      if (!line.startsWith("data: ")) continue;
+      const obj = JSON.parse(line.slice(6));
+      for (const p of obj?.candidates?.[0]?.content?.parts || []) {
+        if (typeof p.text === "string") text += p.text;
+        if (p.functionCall) calls.push(p.functionCall);
+      }
+    }
+    return { text, calls };
+  };
+
+  const geminiTools = [{
+    functionDeclarations: [{
+      name: "read_file",
+      description: "Read file",
+      parameters: { type: "OBJECT", properties: { path: { type: "STRING" } }, required: ["path"] },
+    }],
+  }];
+
+  // Turn 1: stalls at cs=1 after tool_call -> delivered via interrupt() AND seeds 1014!
+  const r1 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      tools: geminiTools,
+      contents: [{ role: "user", parts: [{ text: "Inspect Google Sheet and read spec.txt" }] }],
+    },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  const p1 = parseGeminiSse(await r1.text());
+  assert.equal(p1.text.trim(), "Checking Google Sheet.");
+  assert.equal(p1.calls.length, 1);
+  assert.deepEqual(p1.calls[0].args, { path: "spec.txt" });
+  assert.equal(f.app.overview().prefixCache.entries, 1);
+
+  // Turn 2: replays tool call + functionResponse -> MUST HIT delta cache & inherit wireEscapeMask!
+  const r2 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      tools: geminiTools,
+      contents: [
+        { role: "user", parts: [{ text: "Inspect Google Sheet and read spec.txt" }] },
+        {
+          role: "model",
+          parts: [
+            { text: "Checking Google Sheet." },
+            { functionCall: { name: "read_file", args: { path: "spec.txt" } } },
+          ],
+        },
+        { role: "user", parts: [{ functionResponse: { name: "read_file", response: { content: "SPEC_BODY" } } }] },
+      ],
+    },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  const p2 = parseGeminiSse(await r2.text());
+  assert.equal(p2.text, "Delta reply after cs=1 tool seed: Google Sheet ok.");
+  assert.equal(p2.text.includes("\u200b"), false);
+  assert.deepEqual(wireLog.map((x) => x.hasCont), [false, true]);
+  assert.equal(wireLog[1].text.includes("Inspect Google"), false);
+  assert.equal(f.app.overview().requests[0].continued, true);
+});
+
+test("cs=1 postOutputIdleStall seeds and commits continuation handle across both seed AND delta turns", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+  f.app.provider.postToolIdleMs = 40;
+  f.app.provider.postOutputIdleMs = 50;
+  f.app.provider.postOutputToolIdleMs = 50;
+
+  const wireLog = [];
+  let turnNum = 0;
+  f.app.provider.openTurn = (_token, opts) => {
+    turnNum++;
+    const n = turnNum;
+    wireLog.push({ hasCont: Buffer.isBuffer(opts.continuation), text: opts.messages[0].content });
+    let releaseStall = null;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "headers", httpStatus: 200 };
+          yield { type: "frame", bytes: contFrame("c_cs1_text", `tok_${n}`) };
+          if (n === 1) {
+            yield { type: "frame", bytes: responseFrame("Turn 1 complete text stalled at cs=1.", { convId: "c_cs1_text", completed: false }) };
+            await new Promise((resolve) => { releaseStall = resolve; });
+            return;
+          }
+          if (n === 2) {
+            yield { type: "frame", bytes: responseFrame("Turn 2 delta text also stalled at cs=1.", { convId: "c_cs1_text", completed: false }) };
+            await new Promise((resolve) => { releaseStall = resolve; });
+            return;
+          }
+          yield { type: "frame", bytes: responseFrame("Turn 3 clean cs=2 hit.", { convId: "c_cs1_text", completed: true }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() { releaseStall?.(); },
+    };
+  };
+
+  // Turn 1: cs=1 postOutputIdleStall -> seeds 1014
+  const r1 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: { contents: [{ role: "user", parts: [{ text: "Initial long prompt " + "X".repeat(300) }] }] },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  await r1.text();
+  assert.equal(f.app.overview().prefixCache.entries, 1);
+
+  // Turn 2: delta HIT that ALSO stalls at cs=1 postOutputIdleStall -> commits lease & records continued:true!
+  const r2 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      contents: [
+        { role: "user", parts: [{ text: "Initial long prompt " + "X".repeat(300) }] },
+        { role: "model", parts: [{ text: "Turn 1 complete text stalled at cs=1." }] },
+        { role: "user", parts: [{ text: "Second question" }] },
+      ],
+    },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  await r2.text();
+  assert.equal(f.app.overview().requests[0].continued, true);
+  assert.equal(f.app.overview().requests[0].prefixCache, "hit");
+  assert.equal(f.app.overview().prefixCache.hits, 1);
+
+  // Turn 3: delta HIT cleanly off the Turn 2 committed cursor!
+  const r3 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      contents: [
+        { role: "user", parts: [{ text: "Initial long prompt " + "X".repeat(300) }] },
+        { role: "model", parts: [{ text: "Turn 1 complete text stalled at cs=1." }] },
+        { role: "user", parts: [{ text: "Second question" }] },
+        { role: "model", parts: [{ text: "Turn 2 delta text also stalled at cs=1." }] },
+        { role: "user", parts: [{ text: "Third question" }] },
+      ],
+    },
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
+  const body3 = await r3.text();
+  assert.ok(body3.includes("Turn 3 clean cs=2 hit."));
+  assert.deepEqual(wireLog.map((x) => x.hasCont), [false, true, true]);
+  assert.equal(f.app.overview().prefixCache.hits, 2);
+});
+
+test("cs=1 postOutputIdleStall and postToolIdleStall seed continuation handles on unary :generateContent, buffered Chat, and non-incremental provider turns", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+  f.app.provider.postToolIdleMs = 40;
+  f.app.provider.postOutputIdleMs = 50;
+  f.app.provider.postOutputToolIdleMs = 50;
+
+  let turnNum = 0;
+  const seenCont = [];
+  f.app.provider.openTurn = (_token, opts) => {
+    turnNum++;
+    const n = turnNum;
+    seenCont.push(Buffer.isBuffer(opts.continuation));
+    let releaseStall = null;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          const convId = n <= 2 ? "c_unary_gemini" : n <= 4 ? "c_buffered_chat" : "c_noninc_direct";
+          yield { type: "frame", bytes: contFrame(convId, `tok_${n}`) };
+          if (n === 1) {
+            yield { type: "frame", bytes: responseFrame("Unary Gemini cs=1 reply.", { convId, completed: false }) };
+            await new Promise((resolve) => { releaseStall = resolve; });
+            return;
+          }
+          if (n === 2) {
+            yield { type: "frame", bytes: responseFrame("Unary Gemini Turn 2 hit.", { convId, completed: true }) };
+            yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+            return;
+          }
+          if (n === 3) {
+            yield {
+              type: "frame",
+              bytes: responseFrame('```tool_call\n{"name":"read_file","arguments":{"path":"notes.txt"}}\n```', { convId, completed: false }),
+            };
+            await new Promise((resolve) => { releaseStall = resolve; });
+            return;
+          }
+          if (n === 4) {
+            yield { type: "frame", bytes: responseFrame("Buffered Chat Turn 2 hit.", { convId, completed: true }) };
+            yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+            return;
+          }
+          // n === 5: direct non-incremental runTurn (incrementalOutput: false) with wire escape trigger
+          yield { type: "frame", bytes: responseFrame("Non-incremental Google Sh\u200beet cs=1 answer.", { convId, completed: false }) };
+          await new Promise((resolve) => { releaseStall = resolve; });
+        },
+      },
+      cancel() { releaseStall?.(); },
+    };
+  };
+
+  // 1) Unary :generateContent cs=1 postOutputIdleStall seed -> Turn 2 hit
+  const u1 = await f.api("/v1beta/models/gemini-neon:generateContent", {
+    method: "POST",
+    body: { contents: [{ role: "user", parts: [{ text: "Unary prompt A" }] }] },
+  });
+  assert.equal(u1.status, 200);
+  assert.equal(u1.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal((await u1.json()).candidates[0].content.parts[0].text, "Unary Gemini cs=1 reply.");
+
+  const u2 = await f.api("/v1beta/models/gemini-neon:generateContent", {
+    method: "POST",
+    body: {
+      contents: [
+        { role: "user", parts: [{ text: "Unary prompt A" }] },
+        { role: "model", parts: [{ text: "Unary Gemini cs=1 reply." }] },
+        { role: "user", parts: [{ text: "Unary follow-up" }] },
+      ],
+    },
+  });
+  assert.equal(u2.status, 200);
+  assert.equal(u2.headers.get("x-gemini-prefix-cache"), "hit");
+  assert.equal((await u2.json()).candidates[0].content.parts[0].text, "Unary Gemini Turn 2 hit.");
+
+  // 2) Buffered Chat (stream: false) cs=1 postToolIdleStall seed -> Turn 2 hit
+  const chatTools = [{
+    type: "function",
+    function: {
+      name: "read_file",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+  }];
+  const c1 = await sendChat(f, {
+    model: "gemini-neon",
+    stream: false,
+    tools: chatTools,
+    messages: [{ role: "user", content: "Read notes.txt" }],
+  });
+  assert.equal(c1.status, 200);
+  assert.equal(c1.headers.get("x-gemini-prefix-cache"), "seed");
+  const cj1 = await c1.json();
+  const call1 = cj1.choices[0].message.tool_calls[0];
+  assert.equal(call1.function.name, "read_file");
+
+  const c2 = await sendChat(f, {
+    model: "gemini-neon",
+    stream: false,
+    tools: chatTools,
+    messages: [
+      { role: "user", content: "Read notes.txt" },
+      { role: "assistant", content: null, tool_calls: [call1] },
+      { role: "tool", tool_call_id: call1.id, content: "NOTES_BODY" },
+    ],
+  });
+  assert.equal(c2.status, 200);
+  assert.equal(c2.headers.get("x-gemini-prefix-cache"), "hit");
+  assert.equal((await c2.json()).choices[0].message.content, "Buffered Chat Turn 2 hit.");
+  assert.deepEqual(seenCont, [false, true, false, true]);
+
+  // 3) Direct non-incremental provider.runTurn (incrementalOutput: false) attaches continuationHandle on cs=1
+  const delivered = [];
+  let directErr = null;
+  try {
+    await f.app.provider.runTurn(
+      "acc-0",
+      { model: "gemini-neon", messages: [{ role: "user", content: "Check Google Sheet" }] },
+      (ev) => { delivered.push(ev); },
+      { incrementalOutput: false, captureContinuation: true },
+    );
+  } catch (err) {
+    directErr = err;
+  }
+  assert.equal(directErr?.code, "NATIVE_TURN_TIMEOUT");
+  assert.equal(directErr?.postOutputIdleStall, true);
+  assert.equal(directErr?.partialResult?.content, "Non-incremental Google Sheet cs=1 answer.");
+  assert.equal(directErr?.partialResult?.continuationHandle?.conversationId, "c_noninc_direct");
+  assert.ok(Buffer.isBuffer(directErr?.partialResult?.continuationHandle?.bytes));
+  assert.ok((directErr?.partialResult?.continuationHandle?.wireEscapeMask ?? 0) > 0);
+  assert.ok(delivered.some((ev) => ev.content === "Non-incremental Google Sheet cs=1 answer."));
+});
+
+test("non-cs=1 failures (NATIVE_STREAM_RESET, convIdConflict, parallel_tool_calls violation) never seed or commit continuation handles", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+  f.app.provider.postToolIdleMs = 40;
+  f.app.provider.postOutputIdleMs = 50;
+  f.app.provider.postOutputToolIdleMs = 50;
+
+  let scenario = "stream_reset_seed";
+  f.app.provider.openTurn = (_token, _opts) => {
+    const mode = scenario;
+    let releaseStall = null;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "headers", httpStatus: 200 };
+          if (mode === "stream_reset_seed") {
+            yield { type: "frame", bytes: contFrame("c_reset_seed", "tok_1") };
+            yield { type: "frame", bytes: responseFrame("P".repeat(2500), { convId: "c_reset_seed", completed: false }) };
+            throw Object.assign(new Error("reset"), { code: "NATIVE_STREAM_RESET", status: 502 });
+          }
+          if (mode === "conv_conflict") {
+            yield { type: "frame", bytes: contFrame("c_conflict_a", "tok_1") };
+            yield { type: "frame", bytes: responseFrame("Conflicting conv id text.", { convId: "c_conflict_b", completed: false }) };
+            await new Promise((resolve) => { releaseStall = resolve; });
+            return;
+          }
+          if (mode === "parallel_violation") {
+            yield { type: "frame", bytes: contFrame("c_par", "tok_1") };
+            yield {
+              type: "frame",
+              bytes: responseFrame(
+                '```tool_call\n{"name":"read_file","arguments":{"path":"a"}}\n```\n```tool_call\n{"name":"read_file","arguments":{"path":"b"}}\n```',
+                { convId: "c_par", completed: false },
+              ),
+            };
+            await new Promise((resolve) => { releaseStall = resolve; });
+            return;
+          }
+          if (mode === "clean_seed") {
+            yield { type: "frame", bytes: contFrame("c_delta_reset", "tok_1") };
+            yield { type: "frame", bytes: responseFrame("Clean seed answer.", { convId: "c_delta_reset", completed: true }) };
+            yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+            return;
+          }
+          if (mode === "stream_reset_delta") {
+            yield { type: "frame", bytes: contFrame("c_delta_reset", "tok_2") };
+            yield { type: "frame", bytes: responseFrame("D".repeat(2500), { convId: "c_delta_reset", completed: false }) };
+            throw Object.assign(new Error("reset"), { code: "NATIVE_STREAM_RESET", status: 502 });
+          }
+          yield { type: "frame", bytes: contFrame("c_after_miss", "tok_3") };
+          yield { type: "frame", bytes: responseFrame("After invalidation.", { convId: "c_after_miss", completed: true }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() { releaseStall?.(); },
+    };
+  };
+
+  // 1) Transport drop (NATIVE_STREAM_RESET) after 2.5KB partial output -> delivered as incomplete 200, MUST NOT seed!
+  const rReset = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: { contents: [{ role: "user", parts: [{ text: "Reset test" }] }] },
+  });
+  assert.equal(rReset.status, 200);
+  await rReset.text();
+  assert.equal(f.app.overview().prefixCache.entries, 0);
+
+  // 2) convId mismatch between 1014 and 1003 on cs=1 stall -> MUST NOT seed!
+  scenario = "conv_conflict";
+  const rConflict = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: { contents: [{ role: "user", parts: [{ text: "Conflict test" }] }] },
+  });
+  assert.equal(rConflict.status, 200);
+  await rConflict.text();
+  assert.equal(f.app.overview().prefixCache.entries, 0);
+
+  // 3) parallel_tool_calls: false with 2 emitted tool calls on cs=1 stall -> only 1 call delivered, MUST NOT seed!
+  scenario = "parallel_violation";
+  const rPar = await sendChat(f, {
+    model: "gemini-neon",
+    stream: true,
+    parallel_tool_calls: false,
+    tools: [{
+      type: "function",
+      function: {
+        name: "read_file",
+        parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      },
+    }],
+    messages: [{ role: "user", content: "Read both files" }],
+  });
+  assert.equal(rPar.status, 200);
+  await rPar.text();
+  assert.equal(f.app.overview().prefixCache.entries, 0);
+
+  // 4) Seed cleanly -> delta hits mid-stream NATIVE_STREAM_RESET -> lease MUST be invalidated (Turn 3 misses)!
+  scenario = "clean_seed";
+  const s1 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: { contents: [{ role: "user", parts: [{ text: "Delta reset seed" }] }] },
+  });
+  assert.equal(s1.status, 200);
+  await s1.text();
+  assert.equal(f.app.overview().prefixCache.entries, 1);
+
+  scenario = "stream_reset_delta";
+  const s2 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      contents: [
+        { role: "user", parts: [{ text: "Delta reset seed" }] },
+        { role: "model", parts: [{ text: "Clean seed answer." }] },
+        { role: "user", parts: [{ text: "Trigger reset on delta" }] },
+      ],
+    },
+  });
+  assert.equal(s2.status, 200);
+  await s2.text();
+  assert.equal(f.app.overview().prefixCache.entries, 0);
+
+  scenario = "after_invalidation";
+  const s3 = await f.api("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    method: "POST",
+    body: {
+      contents: [
+        { role: "user", parts: [{ text: "Delta reset seed" }] },
+        { role: "model", parts: [{ text: "Clean seed answer." }] },
+        { role: "user", parts: [{ text: "Trigger reset on delta" }] },
+        { role: "model", parts: [{ text: "D".repeat(2500) }] },
+        { role: "user", parts: [{ text: "Follow up after reset" }] },
+      ],
+    },
+  });
+  assert.equal(s3.status, 200);
+  assert.equal(s3.headers.get("x-gemini-prefix-cache"), "miss");
+  await s3.text();
 });

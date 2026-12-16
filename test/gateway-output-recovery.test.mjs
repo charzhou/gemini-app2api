@@ -5,9 +5,9 @@ import {
   isVerifiedEmptyResponse,
   escapeRobinStallTriggers,
   unescapeRobinStallTriggers,
-  ROBIN_ESCAPE_G_SHORT,
-  ROBIN_ESCAPE_GOOGLE_WORD,
-  ROBIN_ESCAPE_DOCS_DOMAIN,
+  ROBIN_ESCAPE_SHEET,
+  ROBIN_ESCAPE_DOC,
+  ROBIN_ESCAPE_YOUTUBE,
 } from '../src/gateway/output-recovery.mjs';
 import { safeNativeEvidence } from '../src/gateway/native-evidence.mjs';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.mjs';
@@ -327,38 +327,46 @@ test('F1: mid-stream refusal or downgrade after committed >2KB prose or tool cal
   }
 });
 
-test('Robin wire stall-trigger escaping breaks Docs/Sheets triggers, skips non-triggers, respects maxBytes, and preserves streaming monotonicity', async () => {
+test('Robin wire stall-trigger escaping breaks Docs/Sheets/sheet/YouTube triggers inside words, skips non-triggers, respects maxBytes, and preserves streaming monotonicity', async () => {
   const sample = [
     'Google Workspace: Docs, Sheets, Slides, Drive, Calendar, Gmail.',
     '- Google Docs (antigravity-plugins-official/plugin/gdocs)',
     '- Google Sheets (antigravity-plugins-official/plugin/gsheets)',
     '- Google Slides (antigravity-plugins-official/plugin/gslides)',
-    'my_gdocs_file foo_gsheets_bar gdoc gsheet googledoc googlesheets',
+    'my_gdocs_file foo_gsheets_bar gdoc gsheet googledoc googlesheets Google Doc Google Sheet',
+    '<Sheet>bottom sheet and style sheet</Sheet> my_sheet_file SheetComponent stylesheet',
     'https://docs.google.com/document/d/123 https://sheets.google.com/d/456',
-    'google-docs google_sheets logdocs gdocstring bgsheet docs.googledocs',
+    'https://www.youtube.com/watch?v=abc https://youtu.be/xyz https://www.youtube-nocookie.com/embed/1',
+    'google-docs google_sheets logdocs gdocstring bgsheet docs.googledocs youtube',
   ].join('\n');
 
   const escaped = escapeRobinStallTriggers(sample);
   assert.equal(
     escaped.escapedMask,
-    ROBIN_ESCAPE_G_SHORT | ROBIN_ESCAPE_GOOGLE_WORD | ROBIN_ESCAPE_DOCS_DOMAIN,
+    ROBIN_ESCAPE_SHEET | ROBIN_ESCAPE_DOC | ROBIN_ESCAPE_YOUTUBE,
   );
   assert.equal(escaped.literalCollisionMask, 0);
-  // Every empirically proven Robin cs=1 trigger is broken on the wire.
+  // Every empirically proven Robin cs=1 trigger (including bare \bsheet\b and YouTube domains) is broken on the wire.
+  assert.doesNotMatch(escaped.text, /(?<![A-Za-z0-9_])sheet(?![A-Za-z0-9_])/i);
   assert.doesNotMatch(escaped.text, /(?<![A-Za-z0-9])g(?:docs?|sheets?)(?![A-Za-z0-9])/i);
   assert.doesNotMatch(escaped.text, /(?<![A-Za-z0-9])google[ \t\r\n]{0,8}(?:docs?|sheets?)(?![A-Za-z0-9])/i);
   assert.doesNotMatch(escaped.text, /(?<![A-Za-z0-9])docs?\.google(?![A-Za-z0-9])/i);
+  assert.doesNotMatch(escaped.text, /(?<![A-Za-z0-9])(?:youtube(?:-nocookie)?\.com|youtu\.be)(?![A-Za-z0-9])/i);
   // Non-triggers remain byte-for-byte untouched.
   for (const untouched of [
     'Google Workspace',
     'Google Slides',
     'plugin/gslides',
+    'my_sheet_file',
+    'SheetComponent',
+    'stylesheet',
     'https://sheets.google.com/d/456',
     'google-docs',
     'google_sheets',
     'logdocs',
     'gdocstring',
     'bgsheet',
+    'docs.googledo\u200bcs youtube',
   ]) {
     assert.ok(escaped.text.includes(untouched), `non-trigger unexpectedly modified: ${untouched}`);
   }
@@ -371,25 +379,25 @@ test('Robin wire stall-trigger escaping breaks Docs/Sheets triggers, skips non-t
   assert.equal(overBudget.escapedMask, 0);
 
   // Caller-supplied literal ZWS is detected via literalCollisionMask so it is not stripped.
-  const literal = escapeRobinStallTriggers('literal g\u200bdocs and Google Docs');
-  assert.equal(literal.literalCollisionMask, ROBIN_ESCAPE_G_SHORT);
-  assert.equal(literal.escapedMask, ROBIN_ESCAPE_GOOGLE_WORD);
+  const literal = escapeRobinStallTriggers('literal gdo\u200bcs and <Sheet>');
+  assert.equal(literal.literalCollisionMask, ROBIN_ESCAPE_DOC);
+  assert.equal(literal.escapedMask, ROBIN_ESCAPE_SHEET);
   const safeMask = literal.escapedMask & ~literal.literalCollisionMask;
   assert.equal(
-    unescapeRobinStallTriggers('literal g\u200bdocs and Google\u200b Docs', safeMask, { final: true }),
-    'literal g\u200bdocs and Google Docs',
+    unescapeRobinStallTriggers('literal gdo\u200bcs and <Sh\u200beet>', safeMask, { final: true }),
+    'literal gdo\u200bcs and <Sheet>',
   );
 
   // Exhaustive char-by-char streaming monotonicity check (including trailing non-matches and EOF).
-  const allMask = ROBIN_ESCAPE_G_SHORT | ROBIN_ESCAPE_GOOGLE_WORD | ROBIN_ESCAPE_DOCS_DOMAIN;
+  const allMask = ROBIN_ESCAPE_SHEET | ROBIN_ESCAPE_DOC | ROBIN_ESCAPE_YOUTUBE;
   const streamCases = [
-    ['Use plugin/g\u200bdocs)', 'Use plugin/gdocs)'],
-    ['Use plugin/g\u200bdocs', 'Use plugin/gdocs'],
-    ['Google\u200b Docs and Google\u200b Sheets!', 'Google Docs and Google Sheets!'],
-    ['https://docs\u200b.google.com/d/1', 'https://docs.google.com/d/1'],
-    ['docs\u200b.google\u200bdocs!', 'docs.googledocs!'],
-    ['docs\u200b.google\u200b docs', 'docs.google docs'],
-    ['g\u200bdoctest and Google\u200b docker ', 'g\u200bdoctest and Google\u200b docker '],
+    ['Use plugin/gdo\u200bcs)', 'Use plugin/gdocs)'],
+    ['Use plugin/gdo\u200bcs', 'Use plugin/gdocs'],
+    ['Google Do\u200bcs and Google Sh\u200beet and <Sh\u200beet>!', 'Google Docs and Google Sheet and <Sheet>!'],
+    ['https://do\u200bcs.google.com/d/1', 'https://docs.google.com/d/1'],
+    ['https://www.you\u200btube.com/watch?v=1 and https://you\u200btu.be/2 and you\u200btube-nocookie.com', 'https://www.youtube.com/watch?v=1 and https://youtu.be/2 and youtube-nocookie.com'],
+    ['do\u200bcs.google do\u200bcs', 'docs.google docs'],
+    ['gdo\u200bctest and Sh\u200beetComponent and you\u200btuber ', 'gdo\u200bctest and Sh\u200beetComponent and you\u200btuber '],
     ['plain text without zws', 'plain text without zws'],
   ];
   for (const [wireOut, expected] of streamCases) {
@@ -413,12 +421,12 @@ test('Robin wire stall-trigger escaping breaks Docs/Sheets triggers, skips non-t
       openTurn: (_token, opts) => {
         seenWire = opts.messages[0].content;
         const f1 = wrap([
-          m(1, Buffer.concat([m(1, Buffer.from('resp-zws')), m(2, m(1, Buffer.from('Echo plugin/g\u200b')))])),
+          m(1, Buffer.concat([m(1, Buffer.from('resp-zws')), m(2, m(1, Buffer.from('Echo plugin/gdo\u200b')))])),
           m(30, Buffer.from('Used 4 Neon High model')),
           v(9, 0), v(41, 3), v(42, 2),
         ]);
         const f2 = wrap([
-          m(1, Buffer.concat([m(1, Buffer.from('resp-zws')), m(2, m(1, Buffer.from('Echo plugin/g\u200bdocs')))])),
+          m(1, Buffer.concat([m(1, Buffer.from('resp-zws')), m(2, m(1, Buffer.from('Echo plugin/gdo\u200bcs')))])),
           m(30, Buffer.from('Used 4 Neon High model')),
           v(9, 0), v(41, 3), v(42, 2),
         ]);
@@ -446,7 +454,7 @@ test('Robin wire stall-trigger escaping breaks Docs/Sheets triggers, skips non-t
     ev => { if (ev.content) chunks.push(ev.content); },
     { incrementalOutput: true },
   );
-  assert.ok(seenWire.includes('plugin/g\u200bdocs'));
+  assert.ok(seenWire.includes('plugin/gdo\u200bcs'));
   assert.equal(res.content, 'Echo plugin/gdocs');
   assert.equal(chunks.join(''), 'Echo plugin/gdocs');
   assert.equal(res.content.includes('\u200b'), false);

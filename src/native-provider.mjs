@@ -353,7 +353,7 @@ export class NativeDirectProvider {
     const requiresHydrogen = body.model === 'gemini-hydrogen';
     const requiresNeon = body.model === 'gemini-neon';
     const requiresCarbon = body.model === 'gemini-carbon';
-    let rawText = '', rawUpstreamText = '', activeUnescapeMask = 0, frames = 0, received = 0, observedMode = null, observedThinking = null;
+    let rawText = '', rawUpstreamText = '', activeUnescapeMask = 0, nextContinuationEscapeMask = 0, frames = 0, received = 0, observedMode = null, observedThinking = null;
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
     let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
     let observedFallback = null, downgradeReason = null, observedAttribution = null;
@@ -555,7 +555,7 @@ export class NativeDirectProvider {
           wireMessages = [{ ...messages[0], content: escaped.text }];
         }
       }
-      const nextContinuationEscapeMask = normalizeRobinWireEscapeMask(priorEscapeMask | turnEscapeMask);
+      nextContinuationEscapeMask = normalizeRobinWireEscapeMask(priorEscapeMask | turnEscapeMask);
       // The product injects its independent transport; historical research ledgers are untouched.
       const STALE_BLOB_CODES = new Set(['NATIVE_HTTP_REJECTED', 'NATIVE_INVALID_STATUS', 'NATIVE_PRECONDITION_REQUIRED', 'NATIVE_TURN_FAILED']);
       for (let blobAttempt = 0; ; blobAttempt++) {
@@ -1097,6 +1097,7 @@ export class NativeDirectProvider {
       // frame (wrong identity or failed rebase) must never promote old draft calls.
       const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(error?.code);
       const releaseHeld = snapshotAccepted && (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
+      let incrementalFlushClean = false;
       if (incremental && !liveToolError && modeVerified && !sinkFailed) {
         try {
           if (snapshotAccepted && activeUnescapeMask && rawUpstreamText.length > 0) {
@@ -1111,6 +1112,7 @@ export class NativeDirectProvider {
             }
           }
           await publish(liveSplitter.flush({ interrupted: true }), { final: releaseHeld });
+          incrementalFlushClean = true;
         }
         catch (flushError) {
           if (sinkFailed) error = flushError;
@@ -1167,10 +1169,35 @@ export class NativeDirectProvider {
         ...(outputFailureReason ? { outputFailureReason, outputFailureSource: 'exact_text_signature', outputToolCalls: 0 } : {}),
         ...(emptyResponseReason ? { emptyResponseReason } : {}),
       });
+      // Upstream Robin commits the generated turn before stalling at completenessState=1 on
+      // post-generation extension hooks, having already delivered the 1014 continuation handle.
+      // Only verified, cleanly-flushed post-tool / post-output idle stalls may expose that handle.
+      const cs1Suppressed = incremental ? Boolean(liveSplitter?.suppressed) : Boolean(nonIncrementalDelivered?.suppressed);
+      const cs1DeliveryMatches = incremental
+        ? (incrementalFlushClean && publishedCalls === liveCalls.length && publishedContent === liveContent)
+        : Boolean(nonIncrementalDelivered);
+      const cs1ContinuationOk = Boolean(
+        captureContinuation &&
+        safe.code === 'NATIVE_TURN_TIMEOUT' &&
+        (safe.postToolIdleStall === true || safe.postOutputIdleStall === true) &&
+        modeVerified &&
+        snapshotAccepted &&
+        !liveToolError &&
+        !sinkFailed &&
+        !cs1Suppressed &&
+        cs1DeliveryMatches &&
+        !convIdConflict &&
+        capturedContinuation !== null &&
+        (!observed1003ConvId || observed1003ConvId === capturedContinuation.conversationId) &&
+        (!continuationRequest || (continuationVerified && continuationRequest.expectedConvId === capturedContinuation.conversationId)),
+      );
+      const cs1Handle = cs1ContinuationOk
+        ? { conversationId: capturedContinuation.conversationId, bytes: Buffer.from(capturedContinuation.bytes), wireEscapeMask: nextContinuationEscapeMask }
+        : null;
       if (incremental && modeVerified && (publishedContent.length || publishedCalls)) safe.partialResult = { ...identity, content: publishedContent, calls: liveCalls.slice(0, publishedCalls),
-        thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
+        thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), ...(cs1Handle ? { continuationHandle: cs1Handle } : {}), nativeEvidence: safe.nativeEvidence };
       else if (nonIncrementalDelivered) safe.partialResult = { ...identity, content: nonIncrementalDelivered.content, calls: nonIncrementalDelivered.calls,
-        thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
+        thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), ...(cs1Handle ? { continuationHandle: cs1Handle } : {}), nativeEvidence: safe.nativeEvidence };
       throw safe;
     }
     finally {

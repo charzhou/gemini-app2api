@@ -731,6 +731,13 @@ export function createGateway({
     let deltaAttemptedOnLease = false;
     let prefixCacheHeader = null;
     let prefixCacheMissReason = null;
+    let prefixCacheActive = false;
+    let cachePartition = "";
+    let continuationPlan = null;
+    let winningUsedDelta = false;
+    let winningSavedWireBytes = 0;
+    let winningSeedGuard = null;
+    let winningShouldSeed = false;
     res.setHeader("X-Request-ID", id);
     res.setHeader("X-Gemini-Provider-Attempts", "0");
     res.setHeader("X-Gemini-Failover-Count", "0");
@@ -748,16 +755,16 @@ export function createGateway({
       description = describeRequest(canonical);
       if (publicRequest && canonical.model === 'gemini-neon' && !canonical.native_search && !canonical.native_youtube)
         diagnostic = nativeDiagnostic.claim(id);
-      const prefixCacheActive = publicRequest && !mcp && settings.prefixCacheEnabled === true;
+      prefixCacheActive = publicRequest && !mcp && settings.prefixCacheEnabled === true;
       const requestGuard = continuationCache.captureGuard(owner, null);
-      const cachePartition = sid || "";
-      const continuationPlan = prefixCacheActive
+      cachePartition = sid || "";
+      continuationPlan = prefixCacheActive
         ? (preContinuationPlan ?? buildContinuationPlan(canonical, { allowNoStore: allowPrefixCacheNoStore }))
         : null;
-      let winningUsedDelta = false;
-      let winningSavedWireBytes = 0;
-      let winningSeedGuard = null;
-      let winningShouldSeed = false;
+      winningUsedDelta = false;
+      winningSavedWireBytes = 0;
+      winningSeedGuard = null;
+      winningShouldSeed = false;
       if (prefixCacheActive) {
         if (!continuationPlan?.eligible) {
           continuationCache.recordBypass();
@@ -861,6 +868,24 @@ export function createGateway({
               observeNative(attemptTiming, 'finish', true);
               return deltaResult;
             } catch (deltaErr) {
+              // Verified post-tool / post-output idle stalls on delta turns have already committed
+              // the reply upstream and delivered a valid continuation handle; keep the lease live
+              // so the outer catch can commit it after delivery.interrupt() succeeds (otherwise
+              // finally invalidates the lease).
+              const cs1DeltaContinuable = Boolean(
+                prefixCacheActive &&
+                !controller.signal.aborted &&
+                deltaErr?.code === "NATIVE_TURN_TIMEOUT" &&
+                (deltaErr.postToolIdleStall === true || deltaErr.postOutputIdleStall === true) &&
+                deltaErr?.partialResult?.continuationHandle,
+              );
+              if (cs1DeltaContinuable) {
+                winningUsedDelta = true;
+                winningSavedWireBytes = savedBytes;
+                winningShouldSeed = false;
+                winningSeedGuard = null;
+                throw deltaErr;
+              }
               const disposition = delivery.attemptDisposition(deltaErr);
               const canFallbackInPlace =
                 !disposition.replayBlocked &&
@@ -1034,7 +1059,50 @@ export function createGateway({
         status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
         errorCode = errorPayload(error).error.code;
       }
-      if (interrupted) { status = 200; outputIncomplete = true; return; }
+      if (interrupted) {
+        status = 200;
+        outputIncomplete = true;
+        if (winningUsedDelta) continued = true;
+        if (
+          prefixCacheActive &&
+          !controller.signal.aborted &&
+          error?.code === "NATIVE_TURN_TIMEOUT" &&
+          (error.postToolIdleStall === true || error.postOutputIdleStall === true) &&
+          error?.partialResult?.continuationHandle &&
+          store.settings().prefixCacheEnabled === true
+        ) {
+          const partial = error.partialResult;
+          const nextPrefixHash = continuationPlan?.computeNextPrefixHash({
+            role: "assistant",
+            content: partial.content ?? "",
+            tool_calls: partial.calls ?? [],
+          });
+          if (nextPrefixHash) {
+            if (winningUsedDelta && lease && !leaseSettled) {
+              lease.commit({
+                nextPrefixHash,
+                nextContBytes: partial.continuationHandle.bytes,
+                nextConvId: partial.continuationHandle.conversationId,
+                nextWireEscapeMask: partial.continuationHandle.wireEscapeMask ?? 0,
+                savedWireBytes: winningSavedWireBytes,
+              });
+              leaseSettled = true;
+            } else if (winningShouldSeed && winningSeedGuard) {
+              continuationCache.commitSeed({
+                owner,
+                partition: cachePartition,
+                accountId,
+                nextPrefixHash,
+                contBytes: partial.continuationHandle.bytes,
+                convId: partial.continuationHandle.conversationId,
+                wireEscapeMask: partial.continuationHandle.wireEscapeMask ?? 0,
+                guard: winningSeedGuard,
+              });
+            }
+          }
+        }
+        return;
+      }
       if (res.headersSent) status = res.statusCode;
       throw error;
     } finally {

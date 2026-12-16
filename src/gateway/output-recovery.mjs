@@ -6,31 +6,54 @@ import { protocolError } from '../tool-protocol.mjs';
 export const EMPTY_RESPONSE_REASONS = Object.freeze(['no_text', 'whitespace_only', 'thoughts_only', 'post_parse_empty']);
 
 // Upstream Robin stalls indefinitely at completenessState=1 (never emitting cs=2/END_STREAM)
-// when ordinary query text contains Google Docs/Sheets triggers (`gdoc(s)`, `gsheet(s)`,
-// `google doc(s)`, `google sheet(s)`, `googledoc(s)`, `googlesheet(s)`, `docs.google`).
-// Inserting a zero-width space on the wire breaks the upstream trigger cleanly while keeping
-// canonical messages/hashes untouched, and reversible output unescaping strips any echoed ZWS.
+// when ordinary query text matches built-in Workspace/YouTube router triggers:
+// - bare `\bsheet\b` (singular, e.g. `<Sheet>`, `bottom sheet`, `Google Sheet`, `gsheet`)
+// - `gdoc(s)`, `gsheet(s)`, `google\s*doc(s)`, `google\s*sheet(s)`, `docs?.google`
+// - `youtube.com`, `youtube-nocookie.com`, `youtu.be`
+// Inserting a zero-width space *inside* the trigger word breaks both compound and bare `\b`
+// matchers cleanly while keeping canonical messages/hashes untouched, and reversible output
+// unescaping strips any echoed ZWS from those exact positions.
 const ZWS = '\u200b';
-export const ROBIN_ESCAPE_G_SHORT = 1 << 0;
-export const ROBIN_ESCAPE_GOOGLE_WORD = 1 << 1;
-export const ROBIN_ESCAPE_DOCS_DOMAIN = 1 << 2;
-const ROBIN_ESCAPE_ALL = ROBIN_ESCAPE_G_SHORT | ROBIN_ESCAPE_GOOGLE_WORD | ROBIN_ESCAPE_DOCS_DOMAIN;
+export const ROBIN_ESCAPE_SHEET = 1 << 0;
+export const ROBIN_ESCAPE_DOC = 1 << 1;
+export const ROBIN_ESCAPE_YOUTUBE = 1 << 2;
+// Backwards-compatible aliases for earlier bitmask constants.
+export const ROBIN_ESCAPE_G_SHORT = ROBIN_ESCAPE_DOC;
+export const ROBIN_ESCAPE_GOOGLE_WORD = ROBIN_ESCAPE_SHEET;
+export const ROBIN_ESCAPE_DOCS_DOMAIN = ROBIN_ESCAPE_YOUTUBE;
+const ROBIN_ESCAPE_ALL = ROBIN_ESCAPE_SHEET | ROBIN_ESCAPE_DOC | ROBIN_ESCAPE_YOUTUBE;
 
-const ESCAPE_G_SHORT_RE = /(?<![A-Za-z0-9])(g)(docs?|sheets?)(?![A-Za-z0-9])/gi;
-const ESCAPE_GOOGLE_WORD_RE = /(?<![A-Za-z0-9])(google)([ \t\r\n]{0,8})(docs?|sheets?)(?![A-Za-z0-9])/gi;
-const ESCAPE_DOCS_DOMAIN_RE = /(?<![A-Za-z0-9])(docs?)(\.google)(?![A-Za-z0-9])/gi;
+const ESCAPE_SHEET_PREFIX_RE = /(?<![A-Za-z0-9])(g|google[ \t\r\n]{0,8})(sh)(eets?)(?![A-Za-z0-9])/gi;
+const ESCAPE_SHEET_BARE_RE = /(?<![A-Za-z0-9_])(sh)(eet)(?![A-Za-z0-9_])/gi;
+const ESCAPE_DOC_PREFIX_RE = /(?<![A-Za-z0-9])(g|google[ \t\r\n]{0,8})(do)(cs?)(?![A-Za-z0-9])/gi;
+const ESCAPE_DOC_DOMAIN_RE = /(?<![A-Za-z0-9])(do)(cs?\.google)(?![A-Za-z0-9])/gi;
+const ESCAPE_YOUTUBE_RE = /(?<![A-Za-z0-9])(you)(tube(?:-nocookie)?\.com|tu\.be)(?![A-Za-z0-9])/gi;
 
-const UNESCAPE_G_SHORT_RE = /(?<![A-Za-z0-9])(g)\u200b(docs?|sheets?)(?![A-Za-z0-9])/gi;
-const UNESCAPE_GOOGLE_WORD_RE = /(?<![A-Za-z0-9])(google)\u200b([ \t\r\n]{0,8})(docs?|sheets?)(?![A-Za-z0-9])/gi;
-const UNESCAPE_DOCS_DOMAIN_RE = /(?<![A-Za-z0-9])(docs?)\u200b(\.google)(?![A-Za-z0-9])/gi;
+const UNESCAPE_SHEET_PREFIX_RE = /(?<![A-Za-z0-9])(g|google[ \t\r\n]{0,8})(sh)\u200b(eets?)(?![A-Za-z0-9])/gi;
+const UNESCAPE_SHEET_BARE_RE = /(?<![A-Za-z0-9_])(sh)\u200b(eet)(?![A-Za-z0-9_])/gi;
+const UNESCAPE_DOC_PREFIX_RE = /(?<![A-Za-z0-9])(g|google[ \t\r\n]{0,8})(do)\u200b(cs?)(?![A-Za-z0-9])/gi;
+const UNESCAPE_DOC_DOMAIN_RE = /(?<![A-Za-z0-9])(do)\u200b(cs?\.google)(?![A-Za-z0-9])/gi;
+const UNESCAPE_YOUTUBE_RE = /(?<![A-Za-z0-9])(you)\u200b(tube(?:-nocookie)?\.com|tu\.be)(?![A-Za-z0-9])/gi;
 
-const PREFIX_G_SHORT_RE = /(?<![A-Za-z0-9])g$/i;
-const PREFIX_GOOGLE_WORD_RE = /(?<![A-Za-z0-9])google$/i;
-const PREFIX_DOCS_DOMAIN_RE = /(?<![A-Za-z0-9])docs?$/i;
+const PREFIX_SHEET_PREFIX_RE = /(?<![A-Za-z0-9])(?:g|google[ \t\r\n]{0,8})sh$/i;
+const PREFIX_SHEET_BARE_RE = /(?<![A-Za-z0-9_])sh$/i;
+const PREFIX_DOC_PREFIX_RE = /(?<![A-Za-z0-9])(?:g|google[ \t\r\n]{0,8})do$/i;
+const PREFIX_DOC_DOMAIN_RE = /(?<![A-Za-z0-9])do$/i;
+const PREFIX_YOUTUBE_RE = /(?<![A-Za-z0-9])you$/i;
 
-const PENDING_G_SHORT_AFTER_RE = /^(?:d(?:o(?:c(?:s)?)?)?|s(?:h(?:e(?:e(?:t(?:s)?)?)?)?)?)?$/i;
-const PENDING_GOOGLE_WORD_AFTER_RE = /^[ \t\r\n]{0,8}(?:d(?:o(?:c(?:s)?)?)?|s(?:h(?:e(?:e(?:t(?:s)?)?)?)?)?)?$/i;
-const PENDING_DOCS_DOMAIN_AFTER_RE = /^(?:\.(?:g(?:o(?:o(?:g(?:l(?:e)?)?)?)?)?)?)?$/i;
+const PENDING_SHEET_PREFIX_TARGETS = Object.freeze(['eet', 'eets']);
+const PENDING_SHEET_BARE_TARGETS = Object.freeze(['eet']);
+const PENDING_DOC_PREFIX_TARGETS = Object.freeze(['c', 'cs']);
+const PENDING_DOC_DOMAIN_TARGETS = Object.freeze(['c.google', 'cs.google']);
+const PENDING_YOUTUBE_TARGETS = Object.freeze(['tube.com', 'tube-nocookie.com', 'tu.be']);
+
+function isPendingSuffix(after, targets) {
+  const lower = after.toLowerCase();
+  for (const target of targets) {
+    if (target.startsWith(lower)) return true;
+  }
+  return false;
+}
 
 export function normalizeRobinWireEscapeMask(mask) {
   return Number.isSafeInteger(mask) ? (mask & ROBIN_ESCAPE_ALL) : 0;
@@ -42,25 +65,41 @@ export function escapeRobinStallTriggers(text, { maxBytes = PROMPT_MAX_BYTES } =
   }
   let literalCollisionMask = 0;
   if (text.includes(ZWS)) {
-    UNESCAPE_G_SHORT_RE.lastIndex = 0;
-    if (UNESCAPE_G_SHORT_RE.test(text)) literalCollisionMask |= ROBIN_ESCAPE_G_SHORT;
-    UNESCAPE_GOOGLE_WORD_RE.lastIndex = 0;
-    if (UNESCAPE_GOOGLE_WORD_RE.test(text)) literalCollisionMask |= ROBIN_ESCAPE_GOOGLE_WORD;
-    UNESCAPE_DOCS_DOMAIN_RE.lastIndex = 0;
-    if (UNESCAPE_DOCS_DOMAIN_RE.test(text)) literalCollisionMask |= ROBIN_ESCAPE_DOCS_DOMAIN;
+    UNESCAPE_SHEET_PREFIX_RE.lastIndex = 0;
+    UNESCAPE_SHEET_BARE_RE.lastIndex = 0;
+    if (UNESCAPE_SHEET_PREFIX_RE.test(text) || UNESCAPE_SHEET_BARE_RE.test(text)) {
+      literalCollisionMask |= ROBIN_ESCAPE_SHEET;
+    }
+    UNESCAPE_DOC_PREFIX_RE.lastIndex = 0;
+    UNESCAPE_DOC_DOMAIN_RE.lastIndex = 0;
+    if (UNESCAPE_DOC_PREFIX_RE.test(text) || UNESCAPE_DOC_DOMAIN_RE.test(text)) {
+      literalCollisionMask |= ROBIN_ESCAPE_DOC;
+    }
+    UNESCAPE_YOUTUBE_RE.lastIndex = 0;
+    if (UNESCAPE_YOUTUBE_RE.test(text)) {
+      literalCollisionMask |= ROBIN_ESCAPE_YOUTUBE;
+    }
   }
   let escapedMask = 0;
-  let out = text.replace(ESCAPE_G_SHORT_RE, (_m, a, b) => {
-    escapedMask |= ROBIN_ESCAPE_G_SHORT;
-    return `${a}${ZWS}${b}`;
+  let out = text.replace(ESCAPE_SHEET_PREFIX_RE, (_m, lead, sh, tail) => {
+    escapedMask |= ROBIN_ESCAPE_SHEET;
+    return `${lead}${sh}${ZWS}${tail}`;
   });
-  out = out.replace(ESCAPE_GOOGLE_WORD_RE, (_m, a, ws, b) => {
-    escapedMask |= ROBIN_ESCAPE_GOOGLE_WORD;
-    return `${a}${ZWS}${ws}${b}`;
+  out = out.replace(ESCAPE_SHEET_BARE_RE, (_m, sh, tail) => {
+    escapedMask |= ROBIN_ESCAPE_SHEET;
+    return `${sh}${ZWS}${tail}`;
   });
-  out = out.replace(ESCAPE_DOCS_DOMAIN_RE, (_m, a, b) => {
-    escapedMask |= ROBIN_ESCAPE_DOCS_DOMAIN;
-    return `${a}${ZWS}${b}`;
+  out = out.replace(ESCAPE_DOC_PREFIX_RE, (_m, lead, d, tail) => {
+    escapedMask |= ROBIN_ESCAPE_DOC;
+    return `${lead}${d}${ZWS}${tail}`;
+  });
+  out = out.replace(ESCAPE_DOC_DOMAIN_RE, (_m, d, tail) => {
+    escapedMask |= ROBIN_ESCAPE_DOC;
+    return `${d}${ZWS}${tail}`;
+  });
+  out = out.replace(ESCAPE_YOUTUBE_RE, (_m, you, tail) => {
+    escapedMask |= ROBIN_ESCAPE_YOUTUBE;
+    return `${you}${ZWS}${tail}`;
   });
   if (escapedMask === 0) {
     return { text, escapedMask: 0, literalCollisionMask };
@@ -76,14 +115,24 @@ function findPendingRobinUnescapeHold(text, mask) {
   if (lastZws < 0) return -1;
   const after = text.slice(lastZws + 1);
   if (after.length > 20) return -1;
-  const before = text.slice(Math.max(0, lastZws - 12), lastZws);
-  if ((mask & ROBIN_ESCAPE_G_SHORT) && PREFIX_G_SHORT_RE.test(before) && PENDING_G_SHORT_AFTER_RE.test(after)) {
-    return lastZws;
+  const before = text.slice(Math.max(0, lastZws - 20), lastZws);
+  if (mask & ROBIN_ESCAPE_SHEET) {
+    if (
+      (PREFIX_SHEET_PREFIX_RE.test(before) && isPendingSuffix(after, PENDING_SHEET_PREFIX_TARGETS)) ||
+      (PREFIX_SHEET_BARE_RE.test(before) && isPendingSuffix(after, PENDING_SHEET_BARE_TARGETS))
+    ) {
+      return lastZws;
+    }
   }
-  if ((mask & ROBIN_ESCAPE_GOOGLE_WORD) && PREFIX_GOOGLE_WORD_RE.test(before) && PENDING_GOOGLE_WORD_AFTER_RE.test(after)) {
-    return lastZws;
+  if (mask & ROBIN_ESCAPE_DOC) {
+    if (
+      (PREFIX_DOC_PREFIX_RE.test(before) && isPendingSuffix(after, PENDING_DOC_PREFIX_TARGETS)) ||
+      (PREFIX_DOC_DOMAIN_RE.test(before) && isPendingSuffix(after, PENDING_DOC_DOMAIN_TARGETS))
+    ) {
+      return lastZws;
+    }
   }
-  if ((mask & ROBIN_ESCAPE_DOCS_DOMAIN) && PREFIX_DOCS_DOMAIN_RE.test(before) && PENDING_DOCS_DOMAIN_AFTER_RE.test(after)) {
+  if ((mask & ROBIN_ESCAPE_YOUTUBE) && PREFIX_YOUTUBE_RE.test(before) && isPendingSuffix(after, PENDING_YOUTUBE_TARGETS)) {
     return lastZws;
   }
   return -1;
@@ -98,17 +147,17 @@ export function unescapeRobinStallTriggers(text, mask, { final = true } = {}) {
     if (holdFrom >= 0) slice = text.slice(0, holdFrom);
   }
   if (!slice.includes(ZWS)) return slice;
-  // Unescape in reverse escape order (docsDomain -> googleWord -> gShort) so overlapping
-  // sequences like `docs\u200b.google\u200bdocs` round-trip back to `docs.googledocs`.
   let out = slice;
-  if (activeMask & ROBIN_ESCAPE_DOCS_DOMAIN) {
-    out = out.replace(UNESCAPE_DOCS_DOMAIN_RE, '$1$2');
+  if (activeMask & ROBIN_ESCAPE_YOUTUBE) {
+    out = out.replace(UNESCAPE_YOUTUBE_RE, '$1$2');
   }
-  if (activeMask & ROBIN_ESCAPE_GOOGLE_WORD) {
-    out = out.replace(UNESCAPE_GOOGLE_WORD_RE, '$1$2$3');
+  if (activeMask & ROBIN_ESCAPE_DOC) {
+    out = out.replace(UNESCAPE_DOC_DOMAIN_RE, '$1$2');
+    out = out.replace(UNESCAPE_DOC_PREFIX_RE, '$1$2$3');
   }
-  if (activeMask & ROBIN_ESCAPE_G_SHORT) {
-    out = out.replace(UNESCAPE_G_SHORT_RE, '$1$2');
+  if (activeMask & ROBIN_ESCAPE_SHEET) {
+    out = out.replace(UNESCAPE_SHEET_BARE_RE, '$1$2');
+    out = out.replace(UNESCAPE_SHEET_PREFIX_RE, '$1$2$3');
   }
   return out;
 }
