@@ -729,6 +729,8 @@ export function createGateway({
     let lease = null;
     let leaseSettled = false;
     let deltaAttemptedOnLease = false;
+    let prefixCacheHeader = null;
+    let prefixCacheMissReason = null;
     res.setHeader("X-Request-ID", id);
     res.setHeader("X-Gemini-Provider-Attempts", "0");
     res.setHeader("X-Gemini-Failover-Count", "0");
@@ -752,7 +754,6 @@ export function createGateway({
       const continuationPlan = prefixCacheActive
         ? (preContinuationPlan ?? buildContinuationPlan(canonical, { allowNoStore: allowPrefixCacheNoStore }))
         : null;
-      let prefixCacheHeader = null;
       let winningUsedDelta = false;
       let winningSavedWireBytes = 0;
       let winningSeedGuard = null;
@@ -770,6 +771,7 @@ export function createGateway({
             partition: cachePartition,
             prefixHash: continuationPlan.prefixHash,
             availableAccountIds,
+            onMiss: (reason) => { prefixCacheMissReason = reason; },
           });
           prefixCacheHeader = lease ? "hit" : "miss";
         } else {
@@ -795,12 +797,16 @@ export function createGateway({
           lease.releaseWithoutCommit();
           leaseSettled = true;
           lease = null;
-          if (prefixCacheHeader === "hit") prefixCacheHeader = "miss";
+          if (prefixCacheHeader === "hit") {
+            prefixCacheHeader = "miss";
+            prefixCacheMissReason = "account_mismatch";
+          }
         }
         // If a prior delta attempt failed via pool failover (e.g. quota/transient),
         // this retry runs Full Replay, so clear provisional "hit" header.
         if (!canUseDelta && prefixCacheHeader === "hit") {
           prefixCacheHeader = "miss";
+          prefixCacheMissReason = "failover";
         }
         if (!res.headersSent) {
           res.setHeader("X-Gemini-Provider-Attempts", String(providerAttempts));
@@ -1074,6 +1080,8 @@ export function createGateway({
         ...(previousRequestId ? { previousRequestId } : {}),
         toolCalls,
         continued,
+        ...(prefixCacheHeader ? { prefixCache: prefixCacheHeader } : {}),
+        ...(prefixCacheHeader === "miss" && prefixCacheMissReason ? { prefixCacheMissReason } : {}),
         sessionSource: identity.source,
         providerAttempts,
         providerFailures,

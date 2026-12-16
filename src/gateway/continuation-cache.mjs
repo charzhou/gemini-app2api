@@ -7,7 +7,7 @@ import { collectImageInputs } from "../image-input.mjs";
 import { NATIVE_ATTACHMENT_EXTENSIONS, attachmentKindForMime } from "../../native-wire/robin-current.mjs";
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 128;
-export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 8;
+export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 32;
 export const DEFAULT_CONTINUATION_IDLE_TTL_MS = 25 * 60 * 1000;
 export const DEFAULT_CONTINUATION_MAX_AGE_MS = 60 * 60 * 1000;
 export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 64;
@@ -33,7 +33,7 @@ function normalizeToolCallIdForPrefixKey(id) {
 
 const ATTACHMENT_PART_TYPES = new Set(["image_url", "input_audio", "video_url", "file"]);
 
-function normalizeMessageForPrefixKey(message, attachmentState = null) {
+function normalizeMessageForPrefixKey(message, attachmentState = null, toolCallIdState = null) {
   const role = message.role;
   if (Array.isArray(message.content)) {
     const parts = [];
@@ -68,15 +68,29 @@ function normalizeMessageForPrefixKey(message, attachmentState = null) {
   }
   const content = typeof message.content === "string" ? message.content : "";
   if (role === "tool") {
-    return { role, tool_call_id: normalizeToolCallIdForPrefixKey(message.tool_call_id), content };
+    const normId = normalizeToolCallIdForPrefixKey(message.tool_call_id);
+    const canonicalId = toolCallIdState
+      ? (toolCallIdState.byNormId.get(normId) ?? `raw:${normId}`)
+      : normId;
+    return { role, tool_call_id: canonicalId, content };
   }
   if (role === "assistant") {
-    const calls = (message.tool_calls ?? []).map((call) => ({
-      id: normalizeToolCallIdForPrefixKey(call.id),
-      name: call.function.name,
-      arguments: canonicalJsonValue(parseBoundedJson(call.function.arguments)),
-    }));
-    const normalizedContent = calls.length && !content.trim() ? "" : content;
+    const calls = (message.tool_calls ?? []).map((call) => {
+      const normId = normalizeToolCallIdForPrefixKey(call.id);
+      let canonicalId = normId;
+      if (toolCallIdState) {
+        canonicalId = `pos:${toolCallIdState.nextIndex++}`;
+        if (normId) toolCallIdState.byNormId.set(normId, canonicalId);
+      }
+      return {
+        id: canonicalId,
+        name: call.function.name,
+        arguments: canonicalJsonValue(parseBoundedJson(call.function.arguments)),
+      };
+    });
+    // Tool-call fences leave trailing "\n" separators in result.content that clients
+    // often drop or trim on replay; trim surrounding whitespace on tool-calling turns.
+    const normalizedContent = calls.length ? content.trim() : content;
     return calls.length ? { role, content: normalizedContent, tool_calls: calls } : { role, content };
   }
   return { role, content };
@@ -134,8 +148,7 @@ export function buildContinuationPlan(body, { compiledPolicy, allowNoStore = fal
         const rawId = call?.id;
         if (typeof rawId !== "string") continue;
         const normId = normalizeToolCallIdForPrefixKey(rawId);
-        const prior = seenNormalizedCallIds.get(normId);
-        if (prior !== undefined && prior !== rawId) return ineligible;
+        if (seenNormalizedCallIds.has(normId)) return ineligible;
         seenNormalizedCallIds.set(normId, rawId);
       }
     }
@@ -169,21 +182,23 @@ export function buildContinuationPlan(body, { compiledPolicy, allowNoStore = fal
     ? compiledPolicy
     : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto");
   const serializedTools = getCompiledSerializedTools(policy) ?? "[]";
+  const canonicalTools = serializedTools === "[]" ? "[]" : canonicalJsonValue(JSON.parse(serializedTools));
   const identities = body[RESPONSE_TOOL_IDENTITIES];
   const policyHash = crypto.createHash("sha256").update(JSON.stringify({
     model: resolvedModel,
     thinkingLevel: body.thinking_level ?? null,
     parallelToolCalls: body.parallel_tool_calls ?? true,
-    tools: serializedTools,
+    tools: canonicalTools,
     toolChoice: policy.choice,
     namespaces: identities?.size ? [...identities.entries()] : null,
   })).digest("hex");
 
   const attachmentState = { items: resolvedAttachments, cursor: 0 };
+  const toolCallIdState = { nextIndex: 0, byNormId: new Map() };
   const normalizedAll = [];
   let prefixAttachmentCount = 0;
   for (let i = 0; i < body.messages.length; i++) {
-    const normalized = normalizeMessageForPrefixKey(body.messages[i], attachmentState);
+    const normalized = normalizeMessageForPrefixKey(body.messages[i], attachmentState, toolCallIdState);
     if (!normalized) return ineligible;
     normalizedAll.push(normalized);
     if (i === lastAssistantIdx) {
@@ -278,7 +293,14 @@ export function buildContinuationPlan(body, { compiledPolicy, allowNoStore = fal
     prefixAttachmentBytes,
     computeNextPrefixHash(assistantMessage) {
       if (!assistantMessage || assistantMessage.role !== "assistant") return null;
-      return hashContinuationPrefix(policyHash, [...normalizedAll, normalizeMessageForPrefixKey(assistantMessage)]);
+      const nextCallState = {
+        nextIndex: toolCallIdState.nextIndex,
+        byNormId: new Map(toolCallIdState.byNormId),
+      };
+      return hashContinuationPrefix(policyHash, [
+        ...normalizedAll,
+        normalizeMessageForPrefixKey(assistantMessage, null, nextCallState),
+      ]);
     },
   };
 }
@@ -422,9 +444,10 @@ export class ContinuationCache {
    * Synchronously acquire an exclusive lease for an existing conversation head.
    * Returns a lease object on hit, or null on miss (never blocks).
    */
-  acquireLease({ owner, partition, prefixHash, availableAccountIds }) {
+  acquireLease({ owner, partition, prefixHash, availableAccountIds, onMiss = null }) {
     if (!owner || !prefixHash) {
       this.#misses++;
+      onMiss?.("invalid_input");
       return null;
     }
     const now = this.now();
@@ -433,21 +456,25 @@ export class ContinuationCache {
     const entry = this.#byKey.get(key);
     if (!entry) {
       this.#misses++;
+      onMiss?.("no_entry");
       return null;
     }
     if (entry.leased) {
       // Concurrent fork on the same prefix: miss immediately, zero lock wait.
       this.#misses++;
+      onMiss?.("leased");
       return null;
     }
     if (this.#isExpired(entry, now)) {
       this.#deleteEntry(entry, true);
       this.#misses++;
+      onMiss?.("expired");
       return null;
     }
     if (availableAccountIds && !availableAccountIds.has(entry.accountId)) {
       // Bound account is busy/disabled/excluded -> failover via Full Replay without blocking.
       this.#misses++;
+      onMiss?.("account_unavailable");
       return null;
     }
 

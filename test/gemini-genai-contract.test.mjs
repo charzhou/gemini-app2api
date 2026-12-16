@@ -2102,3 +2102,205 @@ test("Gemini routes integrate with ContinuationCache (cachedContentTokenCount), 
   holdRelease();
   assert.equal((await inflight).status, 200);
 });
+
+test("Gemini GenAI multi-turn tool calling hits prefix cache across ID-less replay, rewritten IDs, trimmed prose, and permuted functionResponse keys", async (t) => {
+  const contHandleBytes = Buffer.from("gemini-tool-cont-handle", "utf8");
+  const contFrame = {
+    type: "frame",
+    bytes: m(
+      1014,
+      m(1, Buffer.concat([strField(1, "conv_gemini_tool_cache_1"), m(2, contHandleBytes)])),
+    ),
+  };
+
+  let turn = 0;
+  const f = await createCustomGateway(t, {
+    settingsPatch: { prefixCacheEnabled: true },
+    openTurn: (_token, options) => {
+      turn++;
+      const n = turn;
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield contFrame;
+          if (n === 1) {
+            const text = [
+              "Checking weather and time.",
+              "",
+              "```tool_call",
+              '{"name":"get_weather","arguments":{"city":"Tokyo","unit":"c"}}',
+              "```",
+              "```tool_call",
+              '{"name":"get_time","arguments":{"tz":"Asia/Tokyo"}}',
+              "```",
+              "",
+            ].join("\n");
+            yield makeTextFrame({ text });
+          } else if (n === 2) {
+            assert.ok(options.continuation, "turn 2 must reuse continuation handle");
+            const text = [
+              "```tool_call",
+              '{"name":"get_weather","arguments":{"city":"Osaka","unit":"c"}}',
+              "```",
+            ].join("\n");
+            yield makeTextFrame({ text });
+          } else {
+            assert.ok(options.continuation, "turn 3 must reuse continuation handle");
+            yield makeTextFrame({ text: "Tokyo 22C and Osaka 24C." });
+          }
+          yield END_OK;
+        })(),
+      };
+    },
+  });
+
+  const toolsA = [
+    {
+      functionDeclarations: [
+        {
+          name: "get_weather",
+          description: "Get weather",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              city: { type: "STRING" },
+              unit: { type: "STRING" },
+            },
+            required: ["city"],
+          },
+        },
+        {
+          name: "get_time",
+          description: "Get time",
+          parameters: {
+            type: "OBJECT",
+            properties: { tz: { type: "STRING" } },
+            required: ["tz"],
+          },
+        },
+      ],
+    },
+  ];
+  const toolsB = [
+    {
+      functionDeclarations: [
+        {
+          name: "get_weather",
+          description: "Get weather",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              unit: { type: "STRING" },
+              city: { type: "STRING" },
+            },
+            required: ["city"],
+          },
+        },
+        {
+          name: "get_time",
+          description: "Get time",
+          parameters: {
+            type: "OBJECT",
+            properties: { tz: { type: "STRING" } },
+            required: ["tz"],
+          },
+        },
+      ],
+    },
+  ];
+
+  const baseSystem = { parts: [{ text: "Long system prompt: " + "S".repeat(1200) }] };
+
+  // Turn 1: seed via SSE streaming with prose + 2 parallel tool calls
+  const r1 = await f.gemini("/v1beta/models/gemini-neon:streamGenerateContent?alt=sse", {
+    body: {
+      systemInstruction: baseSystem,
+      tools: toolsA,
+      contents: [{ role: "user", parts: [{ text: "Check Tokyo weather and time" }] }],
+    },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  const sse1 = await r1.text();
+  assert.match(sse1, /"functionCall"/);
+  assert.equal(f.app.overview().requests[0].prefixCache, "seed");
+
+  // Turn 2: Gemini client replays Turn 1 WITHOUT functionCall.id, trims trailing newlines on prose,
+  // and passes functionResponse objects with non-alphabetical keys -> MUST HIT!
+  const r2 = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
+    body: {
+      systemInstruction: baseSystem,
+      tools: toolsB,
+      contents: [
+        { role: "user", parts: [{ text: "Check Tokyo weather and time" }] },
+        {
+          role: "model",
+          parts: [
+            { text: "Checking weather and time." },
+            { functionCall: { name: "get_weather", args: { unit: "c", city: "Tokyo" } } },
+            { functionCall: { name: "get_time", args: { tz: "Asia/Tokyo" } } },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { name: "get_weather", response: { z_note: "sunny", temp_c: 22, a_ok: true } } },
+            { functionResponse: { name: "get_time", response: { zone: "JST", clock: "15:00" } } },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  const j2 = await r2.json();
+  assert.ok(j2.usageMetadata.cachedContentTokenCount > 200);
+  assert.equal(j2.candidates[0].content.parts[0].functionCall.name, "get_weather");
+  assert.equal(f.app.overview().requests[0].prefixCache, "hit");
+
+  // Turn 3: client rewrites Turn 2's call ID to client-internal ID ("oneharness_call_99")
+  // AND permutes Turn 1's functionResponse.response object key order -> MUST STILL HIT!
+  const r3 = await f.gemini("/v1beta/models/gemini-neon:generateContent", {
+    body: {
+      systemInstruction: baseSystem,
+      tools: toolsA,
+      contents: [
+        { role: "user", parts: [{ text: "Check Tokyo weather and time" }] },
+        {
+          role: "model",
+          parts: [
+            { text: "Checking weather and time." },
+            { functionCall: { name: "get_weather", args: { city: "Tokyo", unit: "c" } } },
+            { functionCall: { name: "get_time", args: { tz: "Asia/Tokyo" } } },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { name: "get_weather", response: { a_ok: true, temp_c: 22, z_note: "sunny" } } },
+            { functionResponse: { name: "get_time", response: { clock: "15:00", zone: "JST" } } },
+          ],
+        },
+        {
+          role: "model",
+          parts: [
+            { functionCall: { id: "oneharness_call_99", name: "get_weather", args: { city: "Osaka", unit: "c" } } },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { id: "oneharness_call_99", name: "get_weather", response: { temp_c: 24 } } },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
+  const j3 = await r3.json();
+  assert.equal(j3.candidates[0].content.parts[0].text, "Tokyo 22C and Osaka 24C.");
+  assert.ok(j3.usageMetadata.cachedContentTokenCount > 200);
+  assert.equal(f.app.overview().prefixCache.hits, 2);
+  assert.equal(f.app.overview().prefixCache.misses, 0);
+});

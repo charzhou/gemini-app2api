@@ -1123,3 +1123,140 @@ test("prefix cache supports inline images/PDFs with content-hashed keys, delta-o
   });
   assert.equal(remotePlan.eligible, false);
 });
+
+test("prefix cache hits across client-rewritten tool_call IDs, trimmed tool-turn prose, permuted tool schema keys, and records per-request telemetry", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  const toolsOrderA = [
+    {
+      type: "function",
+      function: {
+        name: "read_file",
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            encoding: { type: "string" },
+          },
+          required: ["path"],
+          additionalProperties: false,
+        },
+      },
+    },
+  ];
+  const toolsOrderB = [
+    {
+      type: "function",
+      function: {
+        name: "read_file",
+        parameters: {
+          type: "object",
+          properties: {
+            encoding: { type: "string" },
+            path: { type: "string" },
+          },
+          required: ["path"],
+          additionalProperties: false,
+        },
+      },
+    },
+  ];
+
+  let turn = 0;
+  f.app.provider.openTurn = (_token, opts) => {
+    turn++;
+    const n = turn;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "frame", bytes: contFrame("c_pos_id", `t_${n}`) };
+          if (n === 1) {
+            const reply = [
+              "Checking both files.",
+              "",
+              "```tool_call",
+              '{"name":"read_file","arguments":{"path":"a.txt","encoding":"utf8"}}',
+              "```",
+              "```tool_call",
+              '{"name":"read_file","arguments":{"path":"b.txt","encoding":"utf8"}}',
+              "```",
+              "",
+            ].join("\n");
+            yield { type: "frame", bytes: responseFrame(reply, { convId: "c_pos_id" }) };
+          } else {
+            yield { type: "frame", bytes: responseFrame(opts.continuation ? "CACHED_DONE" : "REPLAY_DONE", { convId: "c_pos_id" }) };
+          }
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  // Turn 1: seed
+  const r1 = await sendChat(f, {
+    model: "gemini-neon",
+    tools: toolsOrderA,
+    messages: [{ role: "user", content: "Inspect a.txt and b.txt" }],
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal(f.app.overview().requests[0].prefixCache, "seed");
+  await r1.json();
+
+  // Turn 2: client rewrites call IDs to arbitrary client-internal IDs, trims trailing "\n"
+  // from assistant prose, and permutes tool schema property keys -> MUST HIT!
+  const r2 = await sendChat(f, {
+    model: "gemini-neon",
+    tools: toolsOrderB,
+    messages: [
+      { role: "user", content: "Inspect a.txt and b.txt" },
+      {
+        role: "assistant",
+        content: "Checking both files.",
+        tool_calls: [
+          { id: "toolu_client_alpha", type: "function", function: { name: "read_file", arguments: '{"encoding":"utf8","path":"a.txt"}' } },
+          { id: "toolu_client_beta", type: "function", function: { name: "read_file", arguments: '{"path":"b.txt","encoding":"utf8"}' } },
+        ],
+      },
+      { role: "tool", tool_call_id: "toolu_client_beta", content: "B_CONTENT" },
+      { role: "tool", tool_call_id: "toolu_client_alpha", content: "A_CONTENT" },
+    ],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  assert.equal((await r2.json()).choices[0].message.content, "CACHED_DONE");
+  assert.equal(f.app.overview().requests[0].prefixCache, "hit");
+  assert.equal(f.app.overview().requests[0].prefixCacheMissReason, undefined);
+
+  // Turn 3: altered history misses and records prefixCacheMissReason = "no_entry"
+  const r3 = await sendChat(f, {
+    model: "gemini-neon",
+    tools: toolsOrderA,
+    messages: [
+      { role: "user", content: "Different prompt" },
+      { role: "assistant", content: "Unseeded reply" },
+      { role: "user", content: "Follow up" },
+    ],
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "miss");
+  assert.equal(f.app.overview().requests[0].prefixCache, "miss");
+  assert.equal(f.app.overview().requests[0].prefixCacheMissReason, "no_entry");
+
+  // Duplicate raw call.id across assistant turns in same history must fail closed.
+  const dupIdPlan = buildContinuationPlan({
+    model: "gemini-neon",
+    tools: toolsOrderA,
+    messages: [
+      { role: "user", content: "Dup id check" },
+      { role: "assistant", content: null, tool_calls: [{ id: "dup_1", type: "function", function: { name: "read_file", arguments: '{"path":"a"}' } }] },
+      { role: "tool", tool_call_id: "dup_1", content: "A" },
+      { role: "assistant", content: null, tool_calls: [{ id: "dup_1", type: "function", function: { name: "read_file", arguments: '{"path":"b"}' } }] },
+      { role: "tool", tool_call_id: "dup_1", content: "B" },
+    ],
+  });
+  assert.equal(dupIdPlan.eligible, false);
+});

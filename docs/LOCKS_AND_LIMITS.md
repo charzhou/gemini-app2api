@@ -42,7 +42,7 @@
 | 項目 | 預設值 / 範圍 | 超限回應 / 行為 |
 |---|---|---|
 | 全局生成並行 (`maxConcurrent`) | 預設 `8`；設定可調範圍 `1–64` | `429 GATEWAY_BUSY`（或於啟用 `GATEWAY_QUEUE_WAIT_MS` 時進入有界排隊） |
-| 可選無狀態前綴快取 (`prefixCacheEnabled`，亦可以 `GATEWAY_PREFIX_CACHE=1\|0` 設預設值，並於管理台 Settings 即時切換) | 預設 `false`（關閉）；RAM-only 有界 LRU 上限 `128` 筆（每 API key 上限 `8` 筆）、閒置 TTL `25` 分鐘、最長壽命 `60` 分鐘、單對話上限 `64` 輪 | 全程維持 `temporaryChat: true`（不寫入 Gemini 歷史紀錄）；僅於嚴格逐字前綴吻合時重用 Robin `1014` 續接控制碼並於 `usage` 回報完整估算 `prompt_tokens` 與 `cached_tokens`；失效控制碼於首字輸出前自動無縫回退完整重播；`store: false`、圖片、結構化輸出、原生搜尋／YouTube 與 `gemini-auto` 自動略過 |
+| 可選無狀態前綴快取 (`prefixCacheEnabled`，亦可以 `GATEWAY_PREFIX_CACHE=1\|0` 設預設值，並於管理台 Settings 即時切換) | 預設 `false`（關閉）；RAM-only 有界 LRU 上限 `128` 筆（每 API key 上限 `32` 筆）、閒置 TTL `25` 分鐘、最長壽命 `60` 分鐘、單對話上限 `64` 輪 | 全程維持 `temporaryChat: true`（不寫入 Gemini 歷史紀錄）；僅於嚴格逐字前綴吻合時重用 Robin `1014` 續接控制碼並於 `usage` 回報完整估算 `prompt_tokens` 與 `cached_tokens`；失效控制碼於首字輸出前自動無縫回退完整重播；`store: false`、圖片、結構化輸出、原生搜尋／YouTube 與 `gemini-auto` 自動略過 |
 | 可選入場排隊 (`queueWaitMs` / `queueMaxPending`，亦可以 `GATEWAY_QUEUE_WAIT_MS` / `GATEWAY_QUEUE_MAX_PENDING` 設預設值，並於管理台 Settings 即時調整) | 預設 `0`（關閉）；啟用範圍 `100–90,000 ms`、最多 `1–32` 筆（預設 `16`），另設固定排隊原始 body `16 MiB` 上限與 `active + queued <= 96` socket 預留 | 統一協調全局與每帳戶上限，按模型可派發性喚醒避免跨模型隊首阻塞；客戶端斷線立即撤票；隊滿／逾時或即時停用排隊回 `429 GATEWAY_BUSY`，關機回 `503 SERVER_SHUTDOWN` |
 | 可選降級 429 單號短退避 (`downgradeBackoffRetries`，亦可以 `GATEWAY_DOWNGRADE_BACKOFF_RETRIES` 設預設值，並於管理台 Settings 即時調整) | 預設 `0`（關閉）；可設 `1–2`，固定帶 ±15% jitter 時間表 `[4,000, 9,000] ms` | 僅於無替代帳戶可用且遇瞬時 `429 NATIVE_QUOTA_INSUFFICIENT`（`downgradeReason=8`）且剩餘 deadline 充足時重試；`NATIVE_QUOTA_EXHAUSTED`（`2/3/6`）絕不退避重試 |
 | 每帳戶生成並行 | 固定 `2` | 路由改選其他合資格帳戶，或單帳戶測試回 `409 ACCOUNT_BUSY` |

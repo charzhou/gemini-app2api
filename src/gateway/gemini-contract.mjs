@@ -669,6 +669,21 @@ function validBoundedUtf8(value, maxBytes) {
   return typeof value === 'string' && value.isWellFormed() && Buffer.byteLength(value, 'utf8') <= maxBytes;
 }
 
+function canonicalJsonStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return '[' + value.map((item) => (item === undefined ? 'null' : canonicalJsonStringify(item))).join(',') + ']';
+  }
+  const keys = Object.keys(value).sort();
+  const parts = [];
+  for (const key of keys) {
+    const child = value[key];
+    if (child === undefined) continue;
+    parts.push(JSON.stringify(key) + ':' + canonicalJsonStringify(child));
+  }
+  return '{' + parts.join(',') + '}';
+}
+
 function geminiRequestBudget(root, { maxImages = MAX_IMAGES } = {}) {
   const imageLimit = resolveMaxImages(maxImages);
   let nodes = 0, bytes = 0, mediaBytes = 0, strippedBytes = 0, attachmentCount = 0;
@@ -1944,7 +1959,7 @@ export function normalizeGeminiGenerateRequest(
           }
           const args = fc.args === undefined || fc.args === null ? {} : fc.args;
           validateToolCall(fc.name, args, policy, { status: 400, historical: true });
-          const serializedArgs = JSON.stringify(args);
+          const serializedArgs = canonicalJsonStringify(args);
           seenCallIds.add(callId);
           const entry = { id: callId, name: fc.name };
           pendingQueue.push(entry);
@@ -2018,7 +2033,7 @@ export function normalizeGeminiGenerateRequest(
         }
         let serializedResponse;
         try {
-          serializedResponse = JSON.stringify(fr.response);
+          serializedResponse = canonicalJsonStringify(fr.response);
         } catch {
           fail('INVALID_TOOL_RESULT', 400, 'contents.parts.functionResponse.response');
         }
